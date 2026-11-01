@@ -1,5 +1,11 @@
 # Chroma Jellyfin Companion
 
+**Faster library syncing for Chroma.**
+
+Browse locally on Apple TV, iPhone and iPad, with resumable library updates from Jellyfin.
+
+Visual identity work is tracked in [TODO.md](TODO.md).
+
 Optional companion for Chroma on Apple TV, iPhone and iPad. Targets **Jellyfin 10.11.11 / .NET 9**. Earlier Jellyfin versions continue to work with Chroma's standard sync; this binary is not intended for 10.10.
 
 ## Build and install
