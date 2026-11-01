@@ -29,7 +29,7 @@ Omitting the cursor returns an empty bootstrap page with `ResetRequired=true` an
 
 Cursors are HMAC-protected and bound to the user, policy and server epoch. HTTP 410 requires a new bootstrap and inventory. Policy changes (libraries, ratings, tags, unrated content or schedules), folder changes, retention expiry and server/plugin restarts invalidate cursors. Restart expiry is deliberate: events while the plugin was stopped cannot be observed. Each paginated batch has a fixed upper bound, so continuous playback updates cannot prevent completion.
 
-The journal appends compact IDs to Jellyfin's data directory, retains roughly 10,000 events and compacts after another 1,000. It keeps no media files or per-user catalogue copies. There are no timers, library scans, transcoding requests or loopback HTTP requests. A folder change conservatively requests reconciliation instead of enumerating every affected descendant on the Pi. Disk errors disable feed reads and leave standard Jellyfin available.
+The journal appends compact IDs to Jellyfin's data directory, retains roughly 10,000 events and compacts after another 1,000. Events older than 30 days also expire; age compaction waits until a day's worth have expired, so the file is rewritten at most daily. A client away for longer reconciles once from a fresh bootstrap. It keeps no media files or per-user catalogue copies. There are no timers, library scans, transcoding requests or loopback HTTP requests. A folder change conservatively requests reconciliation instead of enumerating every affected descendant on the Pi. Disk errors disable feed reads and leave standard Jellyfin available.
 
 ## Chroma integration
 

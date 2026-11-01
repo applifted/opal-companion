@@ -80,5 +80,37 @@ public sealed class JournalTests : IDisposable
         using var restarted = new ChangeJournal(paths.Object, library.Object, data.Object);
         Assert.Throws<CursorExpiredException>(() => restarted.Read(user, "policy", cursor, 1));
     }
+    [Fact] public void EventsOlderThanThirtyDaysExpireCursorAndLeaveDisk()
+    {
+        var clock = new ManualClock();
+        var paths = new Mock<IApplicationPaths>(); paths.SetupGet(p => p.DataPath).Returns(directory);
+        using var aged = new ChangeJournal(paths.Object, library.Object, data.Object, clock);
+        aged.StartAsync(default).GetAwaiter().GetResult();
+        var stale = aged.Read(user, "policy", null, 1).Cursor;
+        Add(Guid.NewGuid());
+        clock.Now += TimeSpan.FromDays(20);
+        var recent = aged.Read(user, "policy", null, 1).Cursor;
+        var fresh = Guid.NewGuid(); Add(fresh);
+        clock.Now += TimeSpan.FromDays(12);
+        Assert.Throws<CursorExpiredException>(() => aged.Read(user, "policy", stale, 200));
+        Assert.Equal(new[] { fresh }, aged.Read(user, "policy", recent, 200).Ids);
+        Assert.Single(File.ReadLines(Path.Combine(directory, "chroma-journal.jsonl")));
+    }
+    [Fact] public void ExpiryWaitsForADayOfExpiredEventsBeforeRewriting()
+    {
+        var clock = new ManualClock();
+        var paths = new Mock<IApplicationPaths>(); paths.SetupGet(p => p.DataPath).Returns(directory);
+        using var aged = new ChangeJournal(paths.Object, library.Object, data.Object, clock);
+        aged.StartAsync(default).GetAwaiter().GetResult();
+        var cursor = aged.Read(user, "policy", null, 1).Cursor;
+        Add(Guid.NewGuid());
+        clock.Now += TimeSpan.FromDays(30.5);
+        Assert.Single(aged.Read(user, "policy", cursor, 200).Ids);
+    }
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
     public void Dispose() { journal.Dispose(); Directory.Delete(directory, true); }
 }

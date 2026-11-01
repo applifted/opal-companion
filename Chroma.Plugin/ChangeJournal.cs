@@ -17,18 +17,24 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     private readonly IUserDataManager userData;
     private readonly string path;
     private readonly List<Entry> entries = [];
+    private readonly TimeProvider clock;
     private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
     private string epoch = Guid.NewGuid().ToString("N");
     private long sequence;
+    private long floor; // Last discarded sequence; older cursors must reconcile.
     private bool healthy = true;
     private const int Retention = 10000;
-    public record Entry(long Sequence, Guid Item, Guid? User);
+    // Clients away longer than this reconcile once instead of replaying a month of events.
+    public static readonly TimeSpan MaxAge = TimeSpan.FromDays(30);
+    // Age compaction waits for a day of expired events, so the file is rewritten at most daily.
+    private static readonly TimeSpan AgeSlack = TimeSpan.FromDays(1);
+    public record Entry(long Sequence, Guid Item, Guid? User, DateTimeOffset At);
     public record Position(string Epoch, Guid User, string Policy, long Sequence, long? Upper = null);
     public record Batch(string Cursor, Guid[] Ids, bool HasMore);
 
-    public ChangeJournal(IApplicationPaths paths, ILibraryManager library, IUserDataManager userData)
+    public ChangeJournal(IApplicationPaths paths, ILibraryManager library, IUserDataManager userData, TimeProvider? clock = null)
     {
-        this.library = library; this.userData = userData;
+        this.library = library; this.userData = userData; this.clock = clock ?? TimeProvider.System;
         path = Path.Combine(paths.DataPath, "chroma-journal.jsonl");
     }
 
@@ -68,20 +74,29 @@ public sealed class ChangeJournal : IHostedService, IDisposable
         {
             try
             {
-                var entry = new Entry(++sequence, item, user);
+                var entry = new Entry(++sequence, item, user, clock.GetUtcNow());
                 File.AppendAllText(path, JsonSerializer.Serialize(entry) + "\n");
                 entries.Add(entry);
-                if (entries.Count > Retention + 1000)
-                {
-                    entries.RemoveRange(0, entries.Count - Retention);
-                    var temp = path + ".tmp";
-                    File.WriteAllLines(temp, entries.Select(e => JsonSerializer.Serialize(e)));
-                    File.Move(temp, path, true);
-                }
+                Compact();
             }
             catch (IOException) { healthy = false; } // Never break Jellyfin's library event dispatch.
             catch (UnauthorizedAccessException) { healthy = false; }
         }
+    }
+
+    // Caller holds the gate. Bounds the journal by count and by age; no timers, so it runs on use.
+    private void Compact()
+    {
+        var now = clock.GetUtcNow();
+        if (entries.Count <= Retention + 1000 && (entries.Count == 0 || now - entries[0].At <= MaxAge + AgeSlack)) return;
+        var drop = Math.Max(0, entries.Count - Retention);
+        while (drop < entries.Count && now - entries[drop].At > MaxAge) drop++;
+        if (drop == 0) return;
+        floor = entries[drop - 1].Sequence;
+        entries.RemoveRange(0, drop);
+        var temp = path + ".tmp";
+        File.WriteAllLines(temp, entries.Select(e => JsonSerializer.Serialize(e)));
+        File.Move(temp, path, true);
     }
 
     public Batch Read(Guid user, string policy, string? cursor, int limit)
@@ -89,9 +104,11 @@ public sealed class ChangeJournal : IHostedService, IDisposable
         lock (gate)
         {
             if (!healthy) throw new IOException("Journal unavailable");
+            try { Compact(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { healthy = false; throw new IOException("Journal unavailable"); }
             var position = cursor is null ? new Position(epoch, user, policy, sequence) : Decode(cursor);
             if (position.Epoch != epoch || position.User != user || position.Policy != policy
-                || position.Sequence > sequence || position.Sequence < (entries.FirstOrDefault()?.Sequence ?? sequence) - 1)
+                || position.Sequence > sequence || position.Sequence < floor)
                 throw new CursorExpiredException();
             var upper = position.Upper ?? sequence;
             var page = entries.Where(e => e.Sequence > position.Sequence && e.Sequence <= upper).Take(Math.Clamp(limit, 1, 200)).ToArray();
