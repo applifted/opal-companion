@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Chroma Companion</title>
+</head>
+<body>
+    <div id="ChromaConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="ChromaConfigForm">
+                    <div class="sectionTitleContainer flex align-items-center">
+                        <h2 class="sectionTitle">Chroma Companion</h2>
+                    </div>
+                    <p class="fieldDescription">Faster library syncing and out-of-the-box trailer streaming for Chroma on Apple TV, iPhone and iPad.</p>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="EnableTrailers" type="checkbox" is="emby-checkbox" />
+                            <span>Enable trailer streaming and caching</span>
+                        </label>
+                        <div class="fieldDescription">Streams remote trailers through Jellyfin using copy-only remuxing (Jellyfin's built-in ffmpeg) and caches them locally for instant replay. Works out of the box with no extra plugins.</div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="AutoManageTools" type="checkbox" is="emby-checkbox" />
+                            <span>Automatically manage yt-dlp and Deno fallback</span>
+                        </label>
+                        <div class="fieldDescription">If the built-in resolver encounters a YouTube change or non-YouTube trailer, automatically downloads verified standalone yt-dlp and Deno binaries into Jellyfin's data folder.</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="TrailerCacheMaxMegabytes">Trailer cache limit (MB)</label>
+                        <input id="TrailerCacheMaxMegabytes" type="number" min="128" max="65536" step="128" is="emby-input" />
+                        <div class="fieldDescription">Oldest trailers are removed automatically when the cache exceeds this size (128 MB – 65,536 MB).</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="YtDlpPath">yt-dlp path (optional override)</label>
+                        <input id="YtDlpPath" type="text" is="emby-input" placeholder="Leave empty for built-in + auto-managed fallback" />
+                        <div class="fieldDescription">Optional. When specified, this yt-dlp binary is used first instead of the built-in resolver.</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="FfmpegPath">ffmpeg path (optional override)</label>
+                        <input id="FfmpegPath" type="text" is="emby-input" placeholder="Use Jellyfin's built-in ffmpeg" />
+                        <div class="fieldDescription">Leave empty to use Jellyfin's built-in ffmpeg encoder automatically.</div>
+                    </div>
+
+                    <div>
+                        <button is="emby-button" type="submit" class="raised button-submit block">
+                            <span>Save</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        <script type="text/javascript">
+            (function () {
+                const pluginId = '9453bc65-ea62-4df9-b57d-fd1d5a8e9430';
+                const page = document.querySelector('#ChromaConfigPage');
+
+                page.addEventListener('pageshow', function () {
+                    Dashboard.showLoadingMsg();
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        page.querySelector('#EnableTrailers').checked = config.EnableTrailers !== false;
+                        page.querySelector('#AutoManageTools').checked = config.AutoManageTools !== false;
+                        page.querySelector('#TrailerCacheMaxMegabytes').value = config.TrailerCacheMaxMegabytes || 2048;
+                        page.querySelector('#YtDlpPath').value = config.YtDlpPath || '';
+                        page.querySelector('#FfmpegPath').value = config.FfmpegPath || '';
+                        Dashboard.hideLoadingMsg();
+                    });
+                });
+
+                page.querySelector('#ChromaConfigForm').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    Dashboard.showLoadingMsg();
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        config.EnableTrailers = page.querySelector('#EnableTrailers').checked;
+                        config.AutoManageTools = page.querySelector('#AutoManageTools').checked;
+                        config.TrailerCacheMaxMegabytes = parseInt(page.querySelector('#TrailerCacheMaxMegabytes').value, 10) || 2048;
+                        config.YtDlpPath = page.querySelector('#YtDlpPath').value.trim();
+                        config.FfmpegPath = page.querySelector('#FfmpegPath').value.trim();
+                        ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+                            Dashboard.processPluginConfigurationUpdateResult(result);
+                        });
+                    });
+                    return false;
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>

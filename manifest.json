@@ -1,0 +1,20 @@
+[
+  {
+    "guid": "9453bc65-ea62-4df9-b57d-fd1d5a8e9430",
+    "name": "Chroma Companion",
+    "description": "Faster library syncing and optional on-demand trailer streaming for Chroma on Apple TV, iPhone and iPad.",
+    "overview": "Faster library syncing and optional trailer streaming for Chroma.",
+    "owner": "applifted",
+    "category": "General",
+    "versions": [
+      {
+        "version": "1.1.0.0",
+        "changelog": "Add out-of-the-box hybrid trailer streaming (built-in YoutubeExplode + auto-managed yt-dlp/Deno fallback) with ffmpeg copy-only remuxing and configurable LRU disk caching.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/applifted/chroma-jellyfin-plugin/releases/download/v1.1.0/chroma-companion_1.1.0.0.zip",
+        "checksum": "0f86adb3b1259ba7197d6785b8c6b963",
+        "timestamp": "2026-11-27T12:00:00Z"
+      }
+    ]
+  }
+]
