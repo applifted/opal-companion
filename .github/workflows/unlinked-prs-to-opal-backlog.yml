@@ -1,0 +1,64 @@
+# Keeps pull requests that aren't linked to an issue in the "Opal backlog" org project.
+#
+# - A PR with no linked issue ("Fixes #123" in the description, or linked in the
+#   Development sidebar) is added to the project.
+# - If a linked issue is added later (by editing the description), the PR is removed
+#   from the project again, because the issue already represents the work there.
+# - Merged or closed PRs are moved to Done by the project's own workflows.
+#
+# Requires the repository secret OPAL_PROJECT_TOKEN: a fine-grained personal access
+# token owned by Applifted with Organization permissions -> Projects: Read and write,
+# and access to this repository with Pull requests: Read-only.
+name: Unlinked PRs to Opal backlog
+
+on:
+  # pull_request_target so PRs from forks can use the secret once the repo is
+  # public. Safe here: the job never checks out or runs code from the PR.
+  pull_request_target:
+    types: [opened, reopened, edited, ready_for_review]
+
+permissions: {}
+
+jobs:
+  sync-project:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          github-token: ${{ secrets.OPAL_PROJECT_TOKEN }}
+          script: |
+            const prId = context.payload.pull_request.node_id;
+            const { organization } = await github.graphql(
+              `query { organization(login: "Applifted") { projectV2(number: 8) { id } } }`
+            );
+            const projectId = organization.projectV2.id;
+
+            const { node: pr } = await github.graphql(
+              `query($id: ID!) {
+                node(id: $id) {
+                  ... on PullRequest {
+                    closingIssuesReferences(first: 1) { totalCount }
+                    projectItems(first: 50) { nodes { id project { id } } }
+                  }
+                }
+              }`,
+              { id: prId }
+            );
+            const linked = pr.closingIssuesReferences.totalCount > 0;
+            const item = pr.projectItems.nodes.find(n => n.project.id === projectId);
+
+            if (!linked && !item) {
+              await github.graphql(
+                `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: { projectId: $p, contentId: $c }) { item { id } } }`,
+                { p: projectId, c: prId }
+              );
+              core.info('No linked issue: added PR to Opal backlog.');
+            } else if (linked && item) {
+              await github.graphql(
+                `mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }`,
+                { p: projectId, i: item.id }
+              );
+              core.info('PR is now linked to an issue: removed it from Opal backlog.');
+            } else {
+              core.info(linked ? 'Linked to an issue: nothing to do.' : 'Already in Opal backlog.');
+            }
