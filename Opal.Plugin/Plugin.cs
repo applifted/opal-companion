@@ -6,13 +6,14 @@ using MediaBrowser.Controller.Plugins;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
-namespace Chroma.Plugin;
+namespace Opal.Plugin;
 
 public sealed class Plugin(IApplicationPaths paths, IXmlSerializer xml) : BasePlugin<MediaBrowser.Model.Plugins.BasePluginConfiguration>(paths, xml)
 {
-    public override string Name => "Chroma Companion";
+    public override string Name => "Opal Companion";
+    // Keep this ID: Jellyfin identifies the plugin by it, so existing installs upgrade in place.
     public override Guid Id => new("9453bc65-ea62-4df9-b57d-fd1d5a8e9430");
-    public override string Description => "Optional Home and resumable library sync for Chroma.";
+    public override string Description => "Optional Home and resumable library sync for Opal.";
 }
 
 public sealed class Services : IPluginServiceRegistrator

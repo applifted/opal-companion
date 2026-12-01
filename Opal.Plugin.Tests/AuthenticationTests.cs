@@ -1,4 +1,4 @@
-using Chroma.Plugin;
+using Opal.Plugin;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Library;
@@ -21,7 +21,7 @@ public sealed class AuthenticationTests
         var library = new Mock<ILibraryManager>(MockBehavior.Strict);
         var paths = new Mock<IApplicationPaths>(); paths.SetupGet(p => p.DataPath).Returns(Path.GetTempPath());
         using var journal = new ChangeJournal(paths.Object, library.Object, new Mock<IUserDataManager>().Object);
-        var controller = new ChromaController(users.Object, library.Object, new Mock<IDtoService>().Object,
+        var controller = new OpalController(users.Object, library.Object, new Mock<IDtoService>().Object,
             new Mock<ITVSeriesManager>().Object, new Mock<IUserViewManager>().Object, journal);
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
             User = new ClaimsPrincipal(new ClaimsIdentity(id is null ? [] : [new Claim("Jellyfin-UserId", id)], "test")) } };
