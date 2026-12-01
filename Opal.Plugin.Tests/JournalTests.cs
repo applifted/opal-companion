@@ -1,4 +1,4 @@
-using Chroma.Plugin;
+using Opal.Plugin;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Entities.Movies;
@@ -54,7 +54,7 @@ public sealed class JournalTests : IDisposable
         var cursor = journal.Read(user, "policy", null, 1).Cursor;
         for (var i = 0; i < 11002; i++) Add(Guid.NewGuid());
         Assert.Throws<CursorExpiredException>(() => journal.Read(user, "policy", cursor, 200));
-        Assert.True(File.ReadLines(Path.Combine(directory, "chroma-journal.jsonl")).Count() <= 11000);
+        Assert.True(File.ReadLines(Path.Combine(directory, "opal-journal.jsonl")).Count() <= 11000);
     }
     [Fact] public void FolderChangesExpireCursorForAccessReconciliation()
     {

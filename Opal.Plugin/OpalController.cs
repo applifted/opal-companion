@@ -17,12 +17,16 @@ using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Chroma.Plugin;
+namespace Opal.Plugin;
 
-[ApiController, Authorize, Route("Chroma")]
-public sealed class ChromaController(IUserManager users, ILibraryManager library, IDtoService dto,
+// "Opal" is the current route. "Chroma" is kept so Opal builds released before the rename
+// (which call /Chroma/...) keep working. Do not remove it until no supported app build uses it.
+[ApiController, Authorize, Route(OpalController.Route), Route(OpalController.LegacyRoute)]
+public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
     ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal) : ControllerBase
 {
+    public const string Route = "Opal";
+    public const string LegacyRoute = "Chroma";
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
     private static DtoOptions Options => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
         ItemFields.People, ItemFields.MediaSources, ItemFields.MediaStreams, ItemFields.ProductionLocations, ItemFields.Studios], EnableUserData = true };
