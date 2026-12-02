@@ -17,10 +17,10 @@ using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
-namespace Chroma.Plugin;
+namespace Opal.Plugin;
 
-[ApiController, Authorize, Route("Chroma")]
-public sealed class ChromaController(IUserManager users, ILibraryManager library, IDtoService dto,
+[ApiController, Authorize, Route("Opal")]
+public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
     ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal) : ControllerBase
 {
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];

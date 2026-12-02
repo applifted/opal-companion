@@ -6,7 +6,7 @@ using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Hosting;
 
-namespace Chroma.Plugin;
+namespace Opal.Plugin;
 
 // One bounded journal for the server, not one catalogue per device or user. No media scanning.
 // Restart rotates the epoch because changes while the plugin was stopped cannot be observed.
@@ -16,6 +16,9 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     private readonly ILibraryManager library;
     private readonly IUserDataManager userData;
     private readonly string path;
+    private readonly string legacyPath;
+    public const string FileName = "opal-journal.jsonl";
+    public const string LegacyFileName = "chroma-journal.jsonl"; // Written by versions released before the rename.
     private readonly List<Entry> entries = [];
     private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
     private string epoch = Guid.NewGuid().ToString("N");
@@ -29,7 +32,8 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     public ChangeJournal(IApplicationPaths paths, ILibraryManager library, IUserDataManager userData)
     {
         this.library = library; this.userData = userData;
-        path = Path.Combine(paths.DataPath, "chroma-journal.jsonl");
+        path = Path.Combine(paths.DataPath, FileName);
+        legacyPath = Path.Combine(paths.DataPath, LegacyFileName);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -39,6 +43,8 @@ public sealed class ChangeJournal : IHostedService, IDisposable
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, JsonSerializer.Serialize(new { Epoch = epoch }) + "\n");
+            // Restart already invalidates every cursor, so the old journal holds nothing reusable.
+            if (File.Exists(legacyPath)) File.Delete(legacyPath);
         }
         catch (IOException) { healthy = false; }
         catch (UnauthorizedAccessException) { healthy = false; }
