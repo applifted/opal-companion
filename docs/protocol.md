@@ -12,14 +12,15 @@ Omitting the cursor returns an empty bootstrap page with `ResetRequired=true` an
 
 Cursors are HMAC-protected and bound to the user, policy and server epoch. HTTP 410 requires a new bootstrap and inventory. Policy changes (libraries, ratings, tags, unrated content or schedules), folder changes, retention expiry and server/plugin restarts invalidate cursors. Restart expiry is deliberate: events while the plugin was stopped cannot be observed. Each paginated batch has a fixed upper bound, so continuous playback updates cannot prevent completion.
 
-The journal appends compact IDs to Jellyfin's data directory, retains roughly 10,000 events and compacts after another 1,000. It keeps no media files or per-user catalogue copies. There are no timers, library scans, transcoding requests or loopback HTTP requests. A folder change conservatively requests reconciliation instead of enumerating every affected descendant on the Pi. Disk errors disable feed reads and leave standard Jellyfin available.
+The journal appends compact IDs to Jellyfin's data directory, retains roughly 10,000 events and compacts after another 1,000. It keeps no media files or per-user catalogue copies. There are no timers, library scans, transcoding requests or loopback HTTP requests. A folder change conservatively requests reconciliation instead of enumerating every affected descendant. Disk errors disable feed reads and leave standard Jellyfin available.
 
-## Opal integration
+## Client behaviour
 
-The companion client is implemented in [Opal’s shared JellyfinKit package](https://github.com/applifted/opal/tree/main/Packages/JellyfinKit), used by all three device families. The server plugin lives in [applifted/opal-jellyfin-plugin](https://github.com/applifted/opal-jellyfin-plugin). Browsing still reads the local database immediately. Capability probing and refresh happen in the existing sync pipeline. Unsupported versions, absent endpoints and plugin failures silently fall back to standard sync; authentication failures retain existing session handling.
+Opal reads its local library first and refreshes in the background, using the plugin when `Capabilities` reports it. Clients of this protocol should:
 
-`SyncRecord.companionCursor` lives in the existing server/user-scoped SwiftData database. Page application uses the existing metadata merge, shelf reconciliation and removal rules, preserving optimistic edits and the durable action queue for accessible content. Revoked/deleted content follows existing removal semantics. Failed page requests do not advance the cursor; if standard fallback also fails, the last committed cursor survives. Reset does not clear the whole database or action queue.
+- Fall back to standard Jellyfin sync when the plugin is absent, reports an unsupported `Version`, or a request fails. Authentication failures are handled like any other Jellyfin request.
+- Advance the stored cursor only after a page has been applied. A failed request leaves the last committed cursor in place.
+- Treat removed or inaccessible items like deletions in standard sync, and keep pending local changes for content the user can still access.
+- On `ResetRequired` or HTTP 410, run a standard inventory and replay from the new cursor, without discarding pending local changes.
 
-Mock mode can exercise the companion with `MockServer(companionEnabled: true)`; the default remains the standard Jellyfin fixture. Tests use fixtures only, never a real Jellyfin server.
-
-API integration follows the [Jellyfin 12.0 server source](https://github.com/jellyfin/jellyfin/tree/v12.0). Server integration and Raspberry Pi performance still require validation on a disposable Jellyfin instance before release; no production server was contacted during development.
+The endpoints follow the [Jellyfin 12.0 server source](https://github.com/jellyfin/jellyfin/tree/v12.0).
