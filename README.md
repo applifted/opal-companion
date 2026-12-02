@@ -17,13 +17,11 @@ dotnet test Opal.Plugin.Tests
 
 Copy `Opal.Plugin/bin/Release/net9.0/Opal.Plugin.dll` into an `Opal` directory under Jellyfin's plugin directory and restart Jellyfin. Do not copy Jellyfin's dependency assemblies. No configuration, credentials or client setup is needed. Removing the plugin restores standard sync automatically.
 
-Upgrading from a build named Chroma: delete the old `Chroma` plugin directory before adding `Opal`. The plugin ID is unchanged, so Jellyfin treats it as the same plugin; two copies must not be installed at once.
+Upgrading from a build named Chroma: delete the old `Chroma` plugin directory before adding `Opal`. The plugin ID is unchanged, so Jellyfin treats it as the same plugin; two copies must not be installed at once. Endpoints moved from `/Chroma` to `/Opal`, so app builds from before the rename fall back to standard sync until updated.
 
 ## Protocol v1
 
 All endpoints require the normal Jellyfin authenticated **user** session. The user comes from the authenticated principal; callers cannot supply another user ID. Administrative API keys without a user are rejected.
-
-Endpoints live under `/Opal`. The same endpoints are also served under the legacy `/Chroma` prefix so Opal builds released before the rename keep working; keep both until no supported app build uses `/Chroma`.
 
 * `GET /Opal/Capabilities` → `Version`, `Home`, `Changes`.
 * `GET /Opal/Home?limit=24` → `ContinueWatching`, `NextUp`, `LatestMovies`, `LatestShows`, each containing Jellyfin item DTOs. Limits are independent and capped at 50. Jellyfin's own Next Up and grouped latest algorithms are used.

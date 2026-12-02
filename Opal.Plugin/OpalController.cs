@@ -19,14 +19,10 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace Opal.Plugin;
 
-// "Opal" is the current route. "Chroma" is kept so Opal builds released before the rename
-// (which call /Chroma/...) keep working. Do not remove it until no supported app build uses it.
-[ApiController, Authorize, Route(OpalController.Route), Route(OpalController.LegacyRoute)]
+[ApiController, Authorize, Route("Opal")]
 public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
     ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal) : ControllerBase
 {
-    public const string Route = "Opal";
-    public const string LegacyRoute = "Chroma";
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
     private static DtoOptions Options => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
         ItemFields.People, ItemFields.MediaSources, ItemFields.MediaStreams, ItemFields.ProductionLocations, ItemFields.Studios], EnableUserData = true };
