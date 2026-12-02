@@ -6,7 +6,7 @@ Browse locally on Apple TV, iPhone and iPad, with resumable library updates from
 
 Visual identity work is tracked in [TODO.md](TODO.md).
 
-Optional companion for Opal on Apple TV, iPhone and iPad. Targets **Jellyfin 10.11.11 / .NET 9**. Earlier Jellyfin versions continue to work with Opal's standard sync; this binary is not intended for 10.10.
+Optional companion for Opal on Apple TV, iPhone and iPad. Targets **Jellyfin 12.x / .NET 10**. Earlier Jellyfin versions continue to work with Opal's standard sync.
 
 ## Build and install
 
@@ -15,7 +15,7 @@ dotnet build Opal.Plugin -c Release
 dotnet test Opal.Plugin.Tests
 ```
 
-Copy `Opal.Plugin/bin/Release/net9.0/Opal.Plugin.dll` into an `Opal` directory under Jellyfin's plugin directory and restart Jellyfin. Do not copy Jellyfin's dependency assemblies. No configuration, credentials or client setup is needed. Removing the plugin restores standard sync automatically.
+Copy `Opal.Plugin/bin/Release/net10.0/Opal.Plugin.dll` into an `Opal` directory under Jellyfin's plugin directory and restart Jellyfin. Do not copy Jellyfin's dependency assemblies. No configuration, credentials or client setup is needed. Removing the plugin restores standard sync automatically.
 
 Upgrading from a build named Chroma: delete the old `Chroma` plugin directory before adding `Opal`. The plugin ID is unchanged, so Jellyfin treats it as the same plugin; two copies must not be installed at once. Endpoints moved from `/Chroma` to `/Opal`, so app builds from before the rename fall back to standard sync until updated.
 
@@ -41,4 +41,4 @@ The companion client is implemented in [Opal’s shared JellyfinKit package](htt
 
 Mock mode can exercise the companion with `MockServer(companionEnabled: true)`; the default remains the standard Jellyfin fixture. Tests use fixtures only, never a real Jellyfin server.
 
-API integration follows the [Jellyfin 10.11.11 server source](https://github.com/jellyfin/jellyfin/tree/v10.11.11). Server integration and Raspberry Pi performance still require validation on a disposable Jellyfin instance before release; no production server was contacted during development.
+API integration follows the [Jellyfin 12.0 server source](https://github.com/jellyfin/jellyfin/tree/v12.0). Server integration and Raspberry Pi performance still require validation on a disposable Jellyfin instance before release; no production server was contacted during development.
