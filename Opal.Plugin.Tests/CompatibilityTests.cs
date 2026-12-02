@@ -7,15 +7,14 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Xunit;
 
-// Guards the rename from Chroma to Opal: released app builds call /Chroma/... and
-// existing servers have the plugin installed under its original ID.
+// Guards the rename from Chroma to Opal: the app calls /Opal/... and existing servers
+// have the plugin installed under its original ID.
 public sealed class CompatibilityTests
 {
-    [Fact] public void ControllerServesOpalAndLegacyChromaRoutes()
+    [Fact] public void ControllerServesOnlyOpalRoute()
     {
         var routes = typeof(OpalController).GetCustomAttributes<RouteAttribute>().Select(r => r.Template).ToArray();
-        Assert.Contains("Opal", routes);
-        Assert.Contains("Chroma", routes);
+        Assert.Equal(new[] { "Opal" }, routes);
     }
 
     [Fact] public void PluginKeepsOriginalIdSoInstallsUpgradeInPlace()
