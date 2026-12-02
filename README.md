@@ -4,8 +4,6 @@
 
 Browse locally on Apple TV, iPhone and iPad, with resumable library updates from Jellyfin.
 
-Visual identity work is tracked in [TODO.md](TODO.md).
-
 Optional companion for Opal on Apple TV, iPhone and iPad. Targets **Jellyfin 12.x / .NET 10**. Earlier Jellyfin versions continue to work with Opal's standard sync.
 
 ## Build and install
