@@ -1,0 +1,71 @@
+# Publishes a release when a version tag is pushed (version 1.2.0.0 in build.yaml → tag v1.2.0):
+# builds and tests the plugin, attaches the zip to a GitHub Release, and adds the version to
+# manifest.json on the `manifest` branch, which Jellyfin servers read as a plugin repository.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - run: pip install pyyaml
+
+      - name: Check the tag matches build.yaml
+        id: build
+        run: |
+          version=$(python3 -c 'import yaml; print(yaml.safe_load(open("build.yaml"))["version"])')
+          if [ "v${version%.*}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match version ${version} in build.yaml (expected v${version%.*})."
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - run: dotnet test Opal.Plugin.Tests
+
+      - name: Package
+        id: package
+        run: scripts/package-plugin.sh >> "${GITHUB_OUTPUT}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          python3 -c 'import yaml; print(yaml.safe_load(open("build.yaml"))["changelog"].strip())' > notes.md
+          gh release create "${GITHUB_REF_NAME}" "${ZIP}" --verify-tag \
+            --title "Opal Companion ${VERSION%.*}" --notes-file notes.md
+
+      - name: Add the version to the manifest branch
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          MD5: ${{ steps.package.outputs.md5 }}
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/$(basename "${ZIP}")"
+          if git fetch --depth 1 origin manifest:manifest; then
+            git worktree add manifest-branch manifest
+          else
+            git worktree add --orphan -b manifest manifest-branch
+          fi
+          python3 scripts/update-manifest.py manifest-branch/manifest.json build.yaml "${url}" "${MD5}"
+          cd manifest-branch
+          git add manifest.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Add Opal Companion ${VERSION}"
+          git push origin manifest
