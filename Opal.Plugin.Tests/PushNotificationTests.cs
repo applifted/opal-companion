@@ -730,6 +730,186 @@ public sealed class PushNotificationTests : IDisposable
         Assert.Equal((0, 0), (lateSent, lateFailed));
     }
 
+    [Fact]
+    public async Task ResolvesEpisodeSeriesIdThroughSeasonOrParentWhenSeriesIdIsEmpty()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "season_fallback_ch",
+            WebhookSecret = "secret_season_fallback_ch",
+            NewEpisodes = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Slow Horses" };
+        var season = new Season { Id = seasonId, SeriesId = seriesId, Name = "Season 5", IndexNumber = 5 };
+        var epViaSeason = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = Guid.Empty,
+            SeasonId = seasonId,
+            SeriesName = null,
+            Name = "Tall Tales",
+            ParentIndexNumber = 5,
+            IndexNumber = 3,
+        };
+        var epViaParent = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = Guid.Empty,
+            SeasonId = Guid.Empty,
+            ParentId = seasonId,
+            SeriesName = null,
+            Name = "In the Cards",
+            ParentIndexNumber = 5,
+            IndexNumber = 4,
+        };
+
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(season, allowedLibrary);
+        // Intentionally only give season/series folder membership to prove IsInAllowedLibraries resolves via parent chain too.
+        catalog[epViaSeason.Id] = epViaSeason;
+        userVisibleIds.Add(epViaSeason.Id);
+        catalog[epViaParent.Id] = epViaParent;
+        userVisibleIds.Add(epViaParent.Id);
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = epViaSeason });
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = epViaParent });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        await Task.Delay(40);
+
+        Assert.Single(handler.Requests);
+        var root = handler.Requests[0].Body.RootElement;
+        Assert.Equal("episodes", root.GetProperty("kind").GetString());
+        Assert.Equal(seriesId.ToString("N"), root.GetProperty("seriesId").GetString());
+        Assert.Equal("Slow Horses", root.GetProperty("title").GetString());
+        Assert.Equal(2, root.GetProperty("episodes").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task NotifiesOnceWhenVirtualItemBecomesRealAndIgnoresRoutineUpdates()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "virtual_upgrade_ch",
+            WebhookSecret = "secret_virtual_upgrade_ch",
+            NewEpisodes = true,
+            NewMovies = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        var seriesId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Severance" };
+        var ep = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = seriesId,
+            SeriesName = "Severance",
+            Name = "Hello, Ms. Cobel",
+            ParentIndexNumber = 2,
+            IndexNumber = 1,
+            IsVirtualItem = true,
+        };
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(ep, allowedLibrary);
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Empty(handler.Requests);
+
+        // Routine update while still virtual does nothing.
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Empty(handler.Requests);
+
+        // File arrives -> IsVirtualItem flips to false and ItemUpdated fires.
+        ep.IsVirtualItem = false;
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        await Task.Delay(40);
+        Assert.Single(handler.Requests);
+
+        // Subsequent routine metadata updates on an already-notified or already-real item must not notify.
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        var existingMovie = new Movie { Id = Guid.NewGuid(), Name = "Existing Film" };
+        AddCatalogItem(existingMovie, allowedLibrary);
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = existingMovie });
+        await Task.Delay(50);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task NotifiesOnceWhenUnlinkedEpisodeIsLinkedOnItemUpdated()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "unlinked_ep_ch",
+            WebhookSecret = "secret_unlinked_ep_ch",
+            NewEpisodes = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "The Pitt" };
+        var season = new Season { Id = seasonId, SeriesId = seriesId, Name = "Season 1", IndexNumber = 1 };
+        var ep = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = Guid.Empty,
+            SeasonId = Guid.Empty,
+            ParentId = Guid.Empty,
+            SeriesName = null,
+            Name = "7:00 A.M.",
+            ParentIndexNumber = 1,
+            IndexNumber = 1,
+        };
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(season, allowedLibrary);
+        catalog[ep.Id] = ep;
+        userVisibleIds.Add(ep.Id);
+
+        // Added before series/season metadata links exist -> deferred into pendingUnlinkedEpisodeIds.
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Empty(handler.Requests);
+
+        // Update while still unlinked -> still waits.
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Empty(handler.Requests);
+
+        // Season link is attached on ItemUpdated -> resolves SeriesId and sends once.
+        ep.SeasonId = seasonId;
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        await Task.Delay(40);
+        Assert.Single(handler.Requests);
+        Assert.Equal(seriesId.ToString("N"), handler.Requests[0].Body.RootElement.GetProperty("seriesId").GetString());
+
+        // Duplicate ItemUpdated / ItemAdded does not re-notify.
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Single(handler.Requests);
+    }
+
     private sealed class TrackingHttpClient(HttpMessageHandler handler) : HttpClient(handler)
     {
         public bool IsDisposed { get; private set; }

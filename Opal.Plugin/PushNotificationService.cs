@@ -53,6 +53,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 {
     public const string DefaultRelayBaseUrl = "https://opal-push-relay.sajadxabedi.workers.dev";
     private const int MaxDevicesPerUser = 20;
+    private const int MaxTrackedItemIds = 5000;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly BaseItemKind[] PushKinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode];
@@ -73,6 +74,9 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
     private readonly List<PushSubscription> subscriptions = [];
     private readonly HashSet<Guid> pendingItemIds = [];
+    private readonly BoundedSet<Guid> knownVirtualItemIds = new(MaxTrackedItemIds);
+    private readonly BoundedSet<Guid> pendingUnlinkedEpisodeIds = new(MaxTrackedItemIds);
+    private readonly BoundedSet<(Guid UserId, Guid ItemId)> notifiedUserItems = new(MaxTrackedItemIds);
     private readonly SemaphoreSlim flushLock = new(1, 1);
     private readonly CancellationTokenSource shutdownCts = new();
     private CancellationTokenSource? debounceCts;
@@ -101,8 +105,8 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             host,
             logger,
             DefaultRelayBaseUrl,
+            TimeSpan.FromSeconds(5),
             TimeSpan.FromSeconds(30),
-            TimeSpan.FromSeconds(120),
             CreateDefaultHttpClient(),
             ownsHttpClient: true,
             standaloneVisibilityCheck: null)
@@ -141,11 +145,15 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         LoadFromDisk();
     }
 
-    private static HttpClient CreateDefaultHttpClient() =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false })
+    private static HttpClient CreateDefaultHttpClient()
+    {
+        var client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
         {
             Timeout = TimeSpan.FromSeconds(15),
         };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("OpalCompanion/1.1.1");
+        return client;
+    }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -154,6 +162,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             if (disposed || started) return Task.CompletedTask;
             started = true;
             library.ItemAdded += OnItemAdded;
+            library.ItemUpdated += OnItemUpdated;
         }
         return Task.CompletedTask;
     }
@@ -201,9 +210,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 if (started)
                 {
                     library.ItemAdded -= OnItemAdded;
+                    library.ItemUpdated -= OnItemUpdated;
                     started = false;
                 }
                 pendingItemIds.Clear();
+                knownVirtualItemIds.Clear();
+                pendingUnlinkedEpisodeIds.Clear();
+                notifiedUserItems.Clear();
                 firstPendingUtc = null;
                 scheduledDeadlineUtc = null;
                 cts = debounceCts;
@@ -363,6 +376,11 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
             subscriptions.Clear();
             subscriptions.AddRange(updated);
+            logger.LogInformation(
+                "Registered Opal push subscription for user {UserId}, device {DeviceId}, channel {ChannelId}",
+                userId,
+                deviceId,
+                channelId);
             return PushMutationStatus.Ok;
         }
     }
@@ -404,6 +422,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
             subscriptions.Clear();
             subscriptions.AddRange(updated);
+            logger.LogInformation(
+                "Unregistered Opal push subscription for user {UserId}, device {DeviceId}",
+                userId,
+                trimmed);
             return PushMutationStatus.Ok;
         }
     }
@@ -478,9 +500,58 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     private void OnItemAdded(object? sender, ItemChangeEventArgs args)
     {
         var item = args.Item;
+        if (item is null) return;
+        if (item is not (Episode or Movie or Series)) return;
+
+        if (item.IsVirtualItem)
+        {
+            lock (gate)
+            {
+                if (!disposed)
+                {
+                    knownVirtualItemIds.Add(item.Id);
+                }
+            }
+            return;
+        }
+
+        EnqueueItem(item);
+    }
+
+    private void OnItemUpdated(object? sender, ItemChangeEventArgs args)
+    {
+        var item = args.Item;
         if (item is null || item.IsVirtualItem) return;
         if (item is not (Episode or Movie or Series)) return;
 
+        bool wasVirtual;
+        bool isPendingUnlinked;
+        lock (gate)
+        {
+            if (disposed) return;
+            wasVirtual = knownVirtualItemIds.Remove(item.Id);
+            isPendingUnlinked = !wasVirtual && item is Episode && pendingUnlinkedEpisodeIds.Contains(item.Id);
+            if (!wasVirtual && !isPendingUnlinked) return;
+        }
+
+        if (isPendingUnlinked && item is Episode ep)
+        {
+            if (ResolveSeriesId(ep) == Guid.Empty)
+            {
+                return;
+            }
+            lock (gate)
+            {
+                if (disposed) return;
+                pendingUnlinkedEpisodeIds.Remove(ep.Id);
+            }
+        }
+
+        EnqueueItem(item);
+    }
+
+    private void EnqueueItem(BaseItem item)
+    {
         CancellationToken delayToken;
         CancellationToken shutdownToken;
         TimeSpan effectiveDelay;
@@ -648,6 +719,30 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         CancellationToken cancellationToken)
     {
         var staleChannels = new HashSet<string>(StringComparer.Ordinal);
+        var totalSent = 0;
+        var totalFailed = 0;
+
+        var newlyUnlinked = new List<Guid>();
+        foreach (var candidateId in candidateIds)
+        {
+            if (library.GetItemById(candidateId) is Episode rawEp && !rawEp.IsVirtualItem && ResolveSeriesId(rawEp) == Guid.Empty)
+            {
+                newlyUnlinked.Add(rawEp.Id);
+            }
+        }
+        if (newlyUnlinked.Count > 0)
+        {
+            lock (gate)
+            {
+                if (!disposed)
+                {
+                    foreach (var id in newlyUnlinked)
+                    {
+                        pendingUnlinkedEpisodeIds.Add(id);
+                    }
+                }
+            }
+        }
 
         foreach (var userGroup in snapshot.GroupBy(s => s.UserId))
         {
@@ -664,6 +759,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             foreach (var item in visibleItems)
             {
                 if (item.IsVirtualItem) continue;
+                bool alreadyNotified;
+                lock (gate)
+                {
+                    alreadyNotified = notifiedUserItems.Contains((userGroup.Key, item.Id));
+                }
+                if (alreadyNotified) continue;
+
                 switch (item)
                 {
                     case Movie movie when userData.GetUserData(user, movie)?.Played != true:
@@ -672,11 +774,27 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                     case Series series:
                         visibleSeries.Add(series);
                         break;
-                    case Episode episode when episode.SeriesId != Guid.Empty && userData.GetUserData(user, episode)?.Played != true:
-                        if (!episodesBySeries.TryGetValue(episode.SeriesId, out var list))
+                    case Episode episode when userData.GetUserData(user, episode)?.Played != true:
+                        var resolvedSeriesId = ResolveSeriesId(episode);
+                        if (resolvedSeriesId == Guid.Empty)
+                        {
+                            lock (gate)
+                            {
+                                if (!disposed)
+                                {
+                                    pendingUnlinkedEpisodeIds.Add(episode.Id);
+                                }
+                            }
+                            break;
+                        }
+                        lock (gate)
+                        {
+                            pendingUnlinkedEpisodeIds.Remove(episode.Id);
+                        }
+                        if (!episodesBySeries.TryGetValue(resolvedSeriesId, out var list))
                         {
                             list = [];
-                            episodesBySeries[episode.SeriesId] = list;
+                            episodesBySeries[resolvedSeriesId] = list;
                         }
                         list.Add(episode);
                         break;
@@ -741,8 +859,24 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         episodes = episodePayloads,
                     };
 
-                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (rSent, rFailed, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
+                    totalSent += rSent;
+                    totalFailed += rFailed;
+                    if (rSent > 0)
+                    {
+                        lock (gate)
+                        {
+                            if (!disposed)
+                            {
+                                foreach (var ep in liveEpisodes)
+                                {
+                                    notifiedUserItems.Add((userGroup.Key, ep.Id));
+                                    pendingUnlinkedEpisodeIds.Remove(ep.Id);
+                                }
+                            }
+                        }
+                    }
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
             }
@@ -778,8 +912,20 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         year = movie.ProductionYear,
                     };
 
-                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (rSent, rFailed, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
+                    totalSent += rSent;
+                    totalFailed += rFailed;
+                    if (rSent > 0)
+                    {
+                        lock (gate)
+                        {
+                            if (!disposed)
+                            {
+                                notifiedUserItems.Add((userGroup.Key, movie.Id));
+                            }
+                        }
+                    }
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
             }
@@ -815,11 +961,32 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         year = series.ProductionYear,
                     };
 
-                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (rSent, rFailed, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
+                    totalSent += rSent;
+                    totalFailed += rFailed;
+                    if (rSent > 0)
+                    {
+                        lock (gate)
+                        {
+                            if (!disposed)
+                            {
+                                notifiedUserItems.Add((userGroup.Key, series.Id));
+                            }
+                        }
+                    }
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
             }
+        }
+
+        if (totalSent > 0 || totalFailed > 0)
+        {
+            logger.LogInformation(
+                "Flushed Opal push batch: {CandidateCount} candidate(s), {Sent} sent, {Failed} failed",
+                candidateIds.Length,
+                totalSent,
+                totalFailed);
         }
 
         PruneStaleChannels(staleChannels);
@@ -864,36 +1031,99 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         return result;
     }
 
-    private bool IsInAllowedLibraries(BaseItem item, HashSet<Guid> allowedLibraries)
+    private Guid ResolveSeriesId(Episode episode)
+    {
+        if (episode.SeriesId != Guid.Empty)
+        {
+            return episode.SeriesId;
+        }
+        if (episode.SeasonId != Guid.Empty && library.GetItemById(episode.SeasonId) is Season season)
+        {
+            if (season.SeriesId != Guid.Empty)
+            {
+                return season.SeriesId;
+            }
+            if (season.ParentId != Guid.Empty && library.GetItemById(season.ParentId) is Series seasonParentSeries)
+            {
+                return seasonParentSeries.Id;
+            }
+        }
+        if (episode.ParentId != Guid.Empty)
+        {
+            var parent = library.GetItemById(episode.ParentId);
+            if (parent is Season parentSeason)
+            {
+                if (parentSeason.SeriesId != Guid.Empty)
+                {
+                    return parentSeason.SeriesId;
+                }
+                if (parentSeason.ParentId != Guid.Empty && library.GetItemById(parentSeason.ParentId) is Series grandParentSeries)
+                {
+                    return grandParentSeries.Id;
+                }
+            }
+            else if (parent is Series directSeries)
+            {
+                return directSeries.Id;
+            }
+        }
+        try
+        {
+            return episode.FindParent<Series>()?.Id ?? Guid.Empty;
+        }
+        catch (NullReferenceException)
+        {
+            return Guid.Empty;
+        }
+    }
+
+    private BaseItem? SafeGetTopParent(BaseItem item)
+    {
+        try
+        {
+            return item.GetTopParent();
+        }
+        catch (NullReferenceException)
+        {
+            return null;
+        }
+    }
+
+    private bool IsItemInAllowedLibrariesDirect(BaseItem item, HashSet<Guid> allowedLibraries)
     {
         if (ContainsAnyFolder(library.GetCollectionFolders(item), allowedLibraries))
         {
             return true;
         }
 
-        var topParent = item.GetTopParent();
+        var topParent = SafeGetTopParent(item);
         if (topParent is not null && allowedLibraries.Contains(topParent.Id))
         {
             return true;
         }
 
-        if (item.ParentId != Guid.Empty && allowedLibraries.Contains(item.ParentId))
+        return item.ParentId != Guid.Empty && allowedLibraries.Contains(item.ParentId);
+    }
+
+    private bool IsInAllowedLibraries(BaseItem item, HashSet<Guid> allowedLibraries)
+    {
+        if (IsItemInAllowedLibrariesDirect(item, allowedLibraries))
         {
             return true;
         }
 
-        if (item is Episode episode && episode.SeriesId != Guid.Empty && library.GetItemById(episode.SeriesId) is { } series)
+        if (item is Episode episode)
         {
-            if (ContainsAnyFolder(library.GetCollectionFolders(series), allowedLibraries))
+            var resolvedSeriesId = ResolveSeriesId(episode);
+            if (resolvedSeriesId != Guid.Empty
+                && library.GetItemById(resolvedSeriesId) is { } series
+                && IsItemInAllowedLibrariesDirect(series, allowedLibraries))
             {
                 return true;
             }
-            var seriesTop = series.GetTopParent();
-            if (seriesTop is not null && allowedLibraries.Contains(seriesTop.Id))
-            {
-                return true;
-            }
-            if (series.ParentId != Guid.Empty && allowedLibraries.Contains(series.ParentId))
+            if (episode.SeasonId != Guid.Empty
+                && library.GetItemById(episode.SeasonId) is { } season
+                && IsItemInAllowedLibrariesDirect(season, allowedLibraries))
             {
                 return true;
             }
@@ -918,9 +1148,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         {
             return false;
         }
-        if (item is Episode episode && episode.SeriesId != Guid.Empty && library.GetItemById(episode.SeriesId) is { } series)
+        if (item is Episode episode)
         {
-            return standaloneVisibilityCheck(series, user);
+            var resolvedSeriesId = ResolveSeriesId(episode);
+            if (resolvedSeriesId != Guid.Empty && library.GetItemById(resolvedSeriesId) is { } series)
+            {
+                return standaloneVisibilityCheck(series, user);
+            }
         }
         return true;
     }
@@ -1006,6 +1240,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 return (0, 0, false);
             }
             var stale = response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone;
+            logger.LogWarning(
+                "Opal push relay returned HTTP {StatusCode} for channel {ChannelId}",
+                (int)response.StatusCode,
+                channelId);
             return (0, 1, stale);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1014,7 +1252,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Opal push relay delivery failed for channel {ChannelId}", channelId);
+            logger.LogWarning(ex, "Opal push relay delivery failed for channel {ChannelId}", channelId);
             return (0, 1, false);
         }
     }
@@ -1091,4 +1329,45 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
     [GeneratedRegex("^[A-Za-z0-9_-]{16,256}$")]
     private static partial Regex WebhookSecretRegex();
+
+    private sealed class BoundedSet<T>(int capacity) where T : notnull
+    {
+        private readonly Dictionary<T, LinkedListNode<T>> nodes = new();
+        private readonly LinkedList<T> order = new();
+
+        public bool Contains(T value) => nodes.ContainsKey(value);
+
+        public void Add(T value)
+        {
+            if (nodes.TryGetValue(value, out var existing))
+            {
+                order.Remove(existing);
+                order.AddLast(existing);
+                return;
+            }
+            var node = order.AddLast(value);
+            nodes[value] = node;
+            while (nodes.Count > capacity && order.First is { } first)
+            {
+                order.RemoveFirst();
+                nodes.Remove(first.Value);
+            }
+        }
+
+        public bool Remove(T value)
+        {
+            if (!nodes.Remove(value, out var node))
+            {
+                return false;
+            }
+            order.Remove(node);
+            return true;
+        }
+
+        public void Clear()
+        {
+            nodes.Clear();
+            order.Clear();
+        }
+    }
 }
