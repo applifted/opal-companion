@@ -1,44 +1,76 @@
-# Opal Jellyfin Companion
+<img src="assets/icon.png" width="96" alt="Opal Companion icon">
 
-**Faster library syncing for Opal.**
+# Opal Companion
 
-Browse locally on Apple TV, iPhone and iPad, with resumable library updates from Jellyfin.
+**Faster library syncing for the Opal app.**
 
-Visual identity work is tracked in [TODO.md](TODO.md).
+[![Build and test](https://github.com/applifted/opal-jellyfin-plugin/actions/workflows/build.yml/badge.svg)](https://github.com/applifted/opal-jellyfin-plugin/actions/workflows/build.yml)
+[![Licence: GPL v3](https://img.shields.io/badge/licence-GPLv3-blue.svg)](LICENSE)
 
-Optional companion for Opal on Apple TV, iPhone and iPad. Targets **Jellyfin 10.11.11 / .NET 9**. Earlier Jellyfin versions continue to work with Opal's standard sync; this binary is not intended for 10.10.
+Opal Companion is an optional Jellyfin server plugin for Opal on Apple TV, iPhone and iPad. Opal keeps a local copy of your library so browsing is instant. With the plugin installed, Opal can ask Jellyfin for just what changed since its last sync, and load its Home screen in a single request, instead of re-reading the whole library.
 
-## Build and install
+Opal works without the plugin. If it isn't installed, or is disabled or out of date, Opal uses standard Jellyfin sync.
+
+## Requirements
+
+| Jellyfin | Opal Companion |
+| --- | --- |
+| 12.x | 1.x |
+| 10.11 and earlier | Not supported; Opal uses standard sync |
+
+There's nothing to configure. The plugin doesn't transcode, run scheduled tasks or scan your library, and it doesn't connect to anything outside your server.
+
+## Install from the plugin repository
+
+1. In Jellyfin, open **Dashboard → Plugins** and add a plugin repository:
+   - **Name:** Opal
+   - **URL:** `https://raw.githubusercontent.com/applifted/opal-jellyfin-plugin/manifest/manifest.json`
+2. Find **Opal Companion** in the plugin catalog and install it.
+3. Restart Jellyfin.
+
+Updates then appear in the catalog like any other plugin.
+
+## Install manually
+
+1. Download the latest `opal-companion_*.zip` from [Releases](https://github.com/applifted/opal-jellyfin-plugin/releases).
+2. Unzip it into a new `Opal Companion` folder inside Jellyfin's `plugins` folder. On most Linux installs that's `/var/lib/jellyfin/plugins`.
+3. Restart Jellyfin.
+
+### Upgrading from Chroma Companion
+
+Early test builds were called Chroma Companion. Delete the old `Chroma` plugin folder before installing Opal Companion, then restart Jellyfin. The plugin ID is the same, so the two must never be installed together.
+
+## Privacy and security
+
+- Every endpoint requires a signed-in Jellyfin user and only returns what that user can already see. API keys without a user are rejected.
+- The plugin keeps a small change journal of item IDs in Jellyfin's data folder. It stores no media, metadata copies or personal data.
+- Nothing is sent outside your server.
+
+To report a security issue, see [SECURITY.md](SECURITY.md).
+
+## Uninstalling
+
+Open **Dashboard → Plugins**, select **Opal Companion**, choose **Uninstall**, then restart Jellyfin. Opal switches back to standard sync on its own.
+
+## Troubleshooting
+
+- **The plugin shows as NotSupported.** It needs Jellyfin 12. Update Jellyfin, or uninstall the plugin; Opal works without it.
+- **Opal doesn't seem faster.** Make sure Jellyfin was restarted after installing. Opal picks up the plugin on its next library refresh. The first sync after any Jellyfin restart is a full one by design.
+- **Something else.** Check **Dashboard → Logs** for lines mentioning Opal, then [open an issue](https://github.com/applifted/opal-jellyfin-plugin/issues/new/choose).
+
+## Building from source
+
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ```sh
 dotnet build Opal.Plugin -c Release
 dotnet test Opal.Plugin.Tests
 ```
 
-Copy `Opal.Plugin/bin/Release/net9.0/Opal.Plugin.dll` into an `Opal` directory under Jellyfin's plugin directory and restart Jellyfin. Do not copy Jellyfin's dependency assemblies. No configuration, credentials or client setup is needed. Removing the plugin restores standard sync automatically.
+`scripts/package-plugin.sh` builds the installable zip in `dist/` (it also needs Python 3 with PyYAML, and `zip`). See [CONTRIBUTING.md](CONTRIBUTING.md) for how releases work, and [docs/protocol.md](docs/protocol.md) for the API Opal uses.
 
-Upgrading from a build named Chroma: delete the old `Chroma` plugin directory before adding `Opal`. The plugin ID is unchanged, so Jellyfin treats it as the same plugin; two copies must not be installed at once. Endpoints moved from `/Chroma` to `/Opal`, so app builds from before the rename fall back to standard sync until updated.
+## Licence
 
-## Protocol v1
+Copyright © 2026 Applifted. Opal Companion is free software under the [GNU General Public License v3](LICENSE).
 
-All endpoints require the normal Jellyfin authenticated **user** session. The user comes from the authenticated principal; callers cannot supply another user ID. Administrative API keys without a user are rejected.
-
-* `GET /Opal/Capabilities` → `Version`, `Home`, `Changes`.
-* `GET /Opal/Home?limit=24` → `ContinueWatching`, `NextUp`, `LatestMovies`, `LatestShows`, each containing Jellyfin item DTOs. Limits are independent and capped at 50. Jellyfin's own Next Up and grouped latest algorithms are used.
-* `GET /Opal/Changes?cursor=…&limit=200` → `Cursor`, `HasMore`, `ResetRequired`, `Items`, `RemovedIds`. Each page examines at most 200 journal entries, coalesces repeated IDs and resolves current item data through the user's authorised root. Items that disappeared or became inaccessible are tombstones. Watch-state events are user-specific, including affected season/show summaries.
-
-Omitting the cursor returns an empty bootstrap page with `ResetRequired=true` and a cursor captured **before** an authorised standard catalogue inventory. After inventory, replay from that cursor to catch concurrent changes. Never replace a local inventory from an incomplete page. Clients commit each page and its new cursor atomically; replay is safe.
-
-Cursors are HMAC-protected and bound to the user, policy and server epoch. HTTP 410 requires a new bootstrap and inventory. Policy changes (libraries, ratings, tags, unrated content or schedules), folder changes, retention expiry and server/plugin restarts invalidate cursors. Restart expiry is deliberate: events while the plugin was stopped cannot be observed. Each paginated batch has a fixed upper bound, so continuous playback updates cannot prevent completion.
-
-The journal appends compact IDs to Jellyfin's data directory, retains roughly 10,000 events and compacts after another 1,000. It keeps no media files or per-user catalogue copies. There are no timers, library scans, transcoding requests or loopback HTTP requests. A folder change conservatively requests reconciliation instead of enumerating every affected descendant on the Pi. Disk errors disable feed reads and leave standard Jellyfin available.
-
-## Opal integration
-
-The companion client is implemented in [Opal’s shared JellyfinKit package](https://github.com/applifted/opal/tree/main/Packages/JellyfinKit), used by all three device families. The server plugin lives in [applifted/opal-jellyfin-plugin](https://github.com/applifted/opal-jellyfin-plugin). Browsing still reads the local database immediately. Capability probing and refresh happen in the existing sync pipeline. Unsupported versions, absent endpoints and plugin failures silently fall back to standard sync; authentication failures retain existing session handling.
-
-`SyncRecord.companionCursor` lives in the existing server/user-scoped SwiftData database. Page application uses the existing metadata merge, shelf reconciliation and removal rules, preserving optimistic edits and the durable action queue for accessible content. Revoked/deleted content follows existing removal semantics. Failed page requests do not advance the cursor; if standard fallback also fails, the last committed cursor survives. Reset does not clear the whole database or action queue.
-
-Mock mode can exercise the companion with `MockServer(companionEnabled: true)`; the default remains the standard Jellyfin fixture. Tests use fixtures only, never a real Jellyfin server.
-
-API integration follows the [Jellyfin 10.11.11 server source](https://github.com/jellyfin/jellyfin/tree/v10.11.11). Server integration and Raspberry Pi performance still require validation on a disposable Jellyfin instance before release; no production server was contacted during development.
+The Opal name and logo are not covered by the code licence. Opal Companion is not affiliated with or endorsed by the Jellyfin project.

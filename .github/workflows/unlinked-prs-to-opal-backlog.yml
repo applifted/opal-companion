@@ -1,4 +1,6 @@
 # Keeps pull requests that aren't linked to an issue in the "Opal backlog" org project.
+# Only pull requests opened by people with write access to this repository (the team)
+# are tracked; pull requests from anyone else are triaged by hand.
 #
 # - A PR with no linked issue ("Fixes #123" in the description, or linked in the
 #   Development sidebar) is added to the project.
@@ -8,7 +10,8 @@
 #
 # Requires the repository secret OPAL_PROJECT_TOKEN: a fine-grained personal access
 # token owned by Applifted with Organization permissions -> Projects: Read and write,
-# and access to this repository with Pull requests: Read-only.
+# and access to this repository with Pull requests: Read-only (Metadata: Read-only is
+# included, which the permission check uses).
 name: Unlinked PRs to Opal backlog
 
 on:
@@ -27,6 +30,19 @@ jobs:
         with:
           github-token: ${{ secrets.OPAL_PROJECT_TOKEN }}
           script: |
+            let permission = 'none';
+            try {
+              ({ data: { permission } } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo, username: context.payload.pull_request.user.login,
+              }));
+            } catch (error) {
+              core.info(`Permission lookup failed: ${error.message}`);
+            }
+            if (!['admin', 'maintain', 'write'].includes(permission)) {
+              core.info('Opened by someone outside the team: not tracked in Opal backlog.');
+              return;
+            }
+
             const prId = context.payload.pull_request.node_id;
             const { organization } = await github.graphql(
               `query { organization(login: "Applifted") { projectV2(number: 8) { id } } }`
