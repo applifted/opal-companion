@@ -414,48 +414,65 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         CancellationToken cancellationToken = default)
     {
         List<PushSubscription> targets;
+        CancellationToken shutdownToken;
         lock (gate)
         {
+            if (disposed) return (0, 0);
             var trimmedDevice = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
             targets = subscriptions
                 .Where(s => s.UserId == userId && (trimmedDevice is null || s.DeviceId == trimmedDevice))
                 .GroupBy(s => s.ChannelId, StringComparer.Ordinal)
                 .Select(g => g.First())
                 .ToList();
+            if (targets.Count == 0) return (0, 0);
+
+            shutdownToken = shutdownCts.Token;
+            activeWorkerCount++;
+            if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+            {
+                workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
 
-        if (targets.Count == 0) return (0, 0);
-
-        var sent = 0;
-        var failed = 0;
-        var staleChannels = new HashSet<string>(StringComparer.Ordinal);
-        var payload = new
+        try
         {
-            kind = "test",
-            serverName = string.IsNullOrWhiteSpace(host.FriendlyName) ? "Jellyfin" : host.FriendlyName,
-        };
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+            var sent = 0;
+            var failed = 0;
+            var staleChannels = new HashSet<string>(StringComparer.Ordinal);
+            var payload = new
+            {
+                kind = "test",
+                serverName = string.IsNullOrWhiteSpace(host.FriendlyName) ? "Jellyfin" : host.FriendlyName,
+            };
 
-        foreach (var target in targets)
-        {
-            var (rSent, rFailed, stale) = await PostToRelayAsync(
-                target.ChannelId,
-                target.WebhookSecret,
-                payload,
-                cancellationToken).ConfigureAwait(false);
-            sent += rSent;
-            if (rFailed > 0)
+            foreach (var target in targets)
             {
-                failed += rFailed;
+                if (linkedCts.Token.IsCancellationRequested || disposed) break;
+                var (rSent, rFailed, stale) = await PostToRelayAsync(
+                    target.ChannelId,
+                    target.WebhookSecret,
+                    payload,
+                    linkedCts.Token).ConfigureAwait(false);
+                sent += rSent;
+                if (rFailed > 0)
+                {
+                    failed += rFailed;
+                }
+                else if (rSent == 0)
+                {
+                    failed += 1;
+                }
+                if (stale) staleChannels.Add(target.ChannelId);
             }
-            else if (rSent == 0)
-            {
-                failed += 1;
-            }
-            if (stale) staleChannels.Add(target.ChannelId);
+
+            PruneStaleChannels(staleChannels);
+            return (sent, failed);
         }
-
-        PruneStaleChannels(staleChannels);
-        return (sent, failed);
+        finally
+        {
+            ReleaseActiveWorker();
+        }
     }
 
     private void OnItemAdded(object? sender, ItemChangeEventArgs args)

@@ -677,6 +677,58 @@ public sealed class PushNotificationTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => _ = ownedClient.Timeout = TimeSpan.FromSeconds(5));
     }
 
+    [Fact]
+    public async Task CancelledStopAsyncDefersDisposalDuringActiveSendTestAsync()
+    {
+        var ownedClient = new HttpClient(handler);
+        using var service = new PushNotificationService(
+            paths.Object,
+            library.Object,
+            users.Object,
+            userData.Object,
+            host.Object,
+            NullLogger<PushNotificationService>.Instance,
+            "https://push.test",
+            TimeSpan.FromMilliseconds(10),
+            TimeSpan.FromMilliseconds(50),
+            ownedClient,
+            ownsHttpClient: true,
+            standaloneVisibilityCheck: (item, u) => u.Id == userId && userVisibleIds.Contains(item.Id));
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "test_drain_ch",
+            WebhookSecret = "secret_test_drain_ch",
+        }, out _));
+
+        var enteredHttp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHttp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.OnBeforeRequest = async _ =>
+        {
+            enteredHttp.TrySetResult();
+            await releaseHttp.Task.ConfigureAwait(false);
+        };
+
+        var sendTask = service.SendTestAsync(userId);
+        await enteredHttp.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var expiredStop = new CancellationTokenSource();
+        expiredStop.Cancel();
+        await service.StopAsync(expiredStop.Token);
+
+        // HTTP client must remain alive while SendTestAsync is still running.
+        _ = ownedClient.Timeout;
+
+        releaseHttp.TrySetResult();
+        await sendTask;
+
+        // Shared resources are now disposed once SendTestAsync finishes.
+        Assert.Throws<ObjectDisposedException>(() => _ = ownedClient.Timeout = TimeSpan.FromSeconds(5));
+        var (lateSent, lateFailed) = await service.SendTestAsync(userId);
+        Assert.Equal((0, 0), (lateSent, lateFailed));
+    }
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         for (var i = 0; i < 80 && !condition(); i++)
