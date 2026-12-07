@@ -75,6 +75,7 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
             var visible = items.Select(i => i.Id).ToHashSet();
             return Ok(new { batch.Cursor, batch.HasMore, ResetRequired = cursor is null,
                 Items = dto.GetBaseItemDtos(items, ChangesOptions, user),
+                MetadataChangedIds = batch.MetadataIds.Where(visible.Contains).Select(id => id.ToString("N")).ToArray(),
                 RemovedIds = batch.Ids.Where(id => !visible.Contains(id)).Select(id => id.ToString("N")).ToArray() });
         }
         catch (CursorExpiredException) { return StatusCode(410); }

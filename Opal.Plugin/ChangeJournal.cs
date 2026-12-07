@@ -25,7 +25,8 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     private const int Retention = 10000;
     public record Entry(long Sequence, Guid Item, Guid? User);
     public record Position(string Epoch, Guid User, string Policy, long Sequence, long? Upper = null);
-    public record Batch(string Cursor, Guid[] Ids, bool HasMore);
+    /// `MetadataIds` lists the IDs in `Ids` that had a library event, not only a watch-state change.
+    public record Batch(string Cursor, Guid[] Ids, bool HasMore, Guid[] MetadataIds);
 
     public ChangeJournal(IApplicationPaths paths, ILibraryManager library, IUserDataManager userData)
     {
@@ -97,8 +98,10 @@ public sealed class ChangeJournal : IHostedService, IDisposable
             var upper = position.Upper ?? sequence;
             var page = entries.Where(e => e.Sequence > position.Sequence && e.Sequence <= upper).Take(Math.Clamp(limit, 1, 200)).ToArray();
             var end = page.LastOrDefault()?.Sequence ?? upper;
+            var visible = page.Where(e => e.User is null || e.User == user).ToArray();
             return new Batch(Encode(new(epoch, user, policy, end, end < upper ? upper : null)),
-                page.Where(e => e.User is null || e.User == user).Select(e => e.Item).Distinct().ToArray(), end < upper);
+                visible.Select(e => e.Item).Distinct().ToArray(), end < upper,
+                visible.Where(e => e.User is null).Select(e => e.Item).Distinct().ToArray());
         }
     }
     private string Encode(Position position)
