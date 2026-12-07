@@ -4,18 +4,19 @@
 # a matching tag (version 1.2.0.0 → tag v1.2.0).
 name: "Opal Companion"
 guid: "9453bc65-ea62-4df9-b57d-fd1d5a8e9430"
-version: "1.0.0.0"
+version: "1.1.0.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
-overview: "Faster library syncing for the Opal app."
+overview: "Faster library syncing and instant notifications for the Opal app."
 description: >
   Optional server companion for Opal on Apple TV, iPhone and iPad. Adds a resumable
-  library change feed and a single Home request, so Opal can keep its local library
-  up to date with less work. Opal falls back to standard Jellyfin sync without it.
+  library change feed, a single Home request, and optional instant push notifications
+  for new arrivals. Opal falls back to standard Jellyfin sync without it.
 category: "General"
 owner: "applifted"
 imageUrl: "https://raw.githubusercontent.com/applifted/opal-companion/main/assets/thumb.png"
 artifacts:
   - "Opal.Plugin.dll"
 changelog: >
-  First public release.
+  Adds optional instant push notifications for new episodes, movies and shows on
+  iPhone and iPad, with automatic per-user access filtering and batched episode alerts.

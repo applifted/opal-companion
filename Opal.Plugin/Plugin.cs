@@ -13,7 +13,7 @@ public sealed class Plugin(IApplicationPaths paths, IXmlSerializer xml) : BasePl
     public override string Name => "Opal Companion";
     // Keep this ID: Jellyfin identifies the plugin by it, so existing installs upgrade in place.
     public override Guid Id => new("9453bc65-ea62-4df9-b57d-fd1d5a8e9430");
-    public override string Description => "Optional Home and resumable library sync for Opal.";
+    public override string Description => "Optional Home, resumable library sync and instant notifications for Opal.";
 }
 
 public sealed class Services : IPluginServiceRegistrator

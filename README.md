@@ -2,12 +2,12 @@
 
 # Opal Companion
 
-**Faster library syncing for the Opal app.**
+**Faster library syncing and instant notifications for the Opal app.**
 
 [![Build and test](https://github.com/applifted/opal-companion/actions/workflows/build.yml/badge.svg)](https://github.com/applifted/opal-companion/actions/workflows/build.yml)
 [![Licence: GPL v3](https://img.shields.io/badge/licence-GPLv3-blue.svg)](LICENSE)
 
-Opal Companion is an optional Jellyfin server plugin for Opal on Apple TV, iPhone and iPad. Opal keeps a local copy of your library so browsing is instant. With the plugin installed, Opal can ask Jellyfin for just what changed since its last sync, and load its Home screen in a single request, instead of re-reading the whole library.
+Opal Companion is an optional Jellyfin server plugin for Opal on Apple TV, iPhone and iPad. Opal keeps a local copy of your library so browsing is instant. With the plugin installed, Opal can ask Jellyfin for just what changed since its last sync, and load its Home screen in a single request, instead of re-reading the whole library. It can also send optional instant push notifications to iPhone and iPad when new episodes, movies or shows arrive.
 
 Opal works without the plugin. If it isn't installed, or is disabled or out of date, Opal uses standard Jellyfin sync.
 
@@ -18,7 +18,7 @@ Opal works without the plugin. If it isn't installed, or is disabled or out of d
 | 12.x | 1.x |
 | 10.11 and earlier | Not supported; Opal uses standard sync |
 
-There's nothing to configure. The plugin doesn't transcode, run scheduled tasks or scan your library, and it doesn't connect to anything outside your server.
+There's nothing to configure in Jellyfin. The plugin doesn't transcode, run scheduled tasks or scan your library, and it only contacts Opal's push relay when a user enables instant notifications in Opal.
 
 ## Install from the plugin repository
 
@@ -39,8 +39,8 @@ Updates then appear in the catalog like any other plugin.
 ## Privacy and security
 
 - Every endpoint requires a signed-in Jellyfin user and only returns what that user can already see. API keys without a user are rejected.
-- The plugin keeps a small change journal of item IDs in Jellyfin's data folder. It stores no media, metadata copies or personal data.
-- Nothing is sent outside your server.
+- The plugin keeps a small change journal of item IDs and any active push registrations in Jellyfin's data folder. It stores no media, metadata copies or personal data.
+- By default, nothing is sent outside your server. If a user opts in to instant notifications in Opal, the plugin sends only newly arrived item titles and IDs to Opal's fixed HTTPS push relay (`https://opal-push-relay.sajadxabedi.workers.dev`), filtered through that user's Jellyfin library access and parental rules.
 
 To report a security issue, see [SECURITY.md](SECURITY.md).
 
