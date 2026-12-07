@@ -21,7 +21,7 @@ namespace Opal.Plugin;
 
 [ApiController, Authorize, Route("Opal")]
 public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
-    ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal) : ControllerBase
+    ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal, PushNotificationService push) : ControllerBase
 {
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
     private static DtoOptions Options => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
@@ -31,7 +31,7 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         ? users.GetUserById(id) : null;
 
     [HttpGet("Capabilities")]
-    public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true });
+    public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true, Push = true });
 
     [HttpGet("Home")]
     public IActionResult Home([FromQuery] int limit = 24)
@@ -77,5 +77,33 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
                 RemovedIds = batch.Ids.Where(id => !visible.Contains(id)).Select(id => id.ToString("N")).ToArray() });
         }
         catch (CursorExpiredException) { return StatusCode(410); }
+    }
+
+    [HttpPost("Push/Register")]
+    public IActionResult RegisterPush([FromBody] PushRegistrationRequest? request)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        return push.TryRegister(user.Id, request, out var error)
+            ? Ok(new { Registered = true })
+            : BadRequest(new { Error = error });
+    }
+
+    [HttpDelete("Push/Register")]
+    public IActionResult UnregisterPush([FromQuery] string? deviceId)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        if (string.IsNullOrWhiteSpace(deviceId)) return BadRequest(new { Error = "deviceId is required." });
+        return Ok(new { Removed = push.Unregister(user.Id, deviceId) });
+    }
+
+    [HttpPost("Push/Test")]
+    public async Task<IActionResult> TestPush([FromQuery] string? deviceId = null, CancellationToken cancellationToken = default)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var (sent, failed) = await push.SendTestAsync(user.Id, deviceId, cancellationToken).ConfigureAwait(false);
+        return Ok(new { Sent = sent, Failed = failed });
     }
 }

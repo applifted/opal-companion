@@ -1,0 +1,664 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace Opal.Plugin;
+
+public sealed class PushRegistrationRequest
+{
+    public string? DeviceId { get; set; }
+    public string? ChannelId { get; set; }
+    public string? WebhookSecret { get; set; }
+    public bool NewEpisodes { get; set; } = true;
+    public bool NewMovies { get; set; } = true;
+    public bool NewShows { get; set; }
+    public string? EpisodesScope { get; set; }
+}
+
+public sealed class PushSubscription
+{
+    public Guid UserId { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
+    public string ChannelId { get; set; } = string.Empty;
+    public string WebhookSecret { get; set; } = string.Empty;
+    public bool NewEpisodes { get; set; } = true;
+    public bool NewMovies { get; set; } = true;
+    public bool NewShows { get; set; }
+    public string EpisodesScope { get; set; } = "watching";
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+}
+
+public sealed partial class PushNotificationService : IHostedService, IDisposable
+{
+    public const string DefaultRelayBaseUrl = "https://opal-push-relay.sajadxabedi.workers.dev";
+    private const int MaxDevicesPerUser = 20;
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly BaseItemKind[] PushKinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode];
+
+    private readonly object gate = new();
+    private readonly ILibraryManager library;
+    private readonly IUserManager users;
+    private readonly IUserDataManager userData;
+    private readonly IServerApplicationHost host;
+    private readonly ILogger<PushNotificationService> logger;
+    private readonly string storagePath;
+    private readonly string relayBaseUrl;
+    private readonly TimeSpan debounceDelay;
+    private readonly HttpClient httpClient;
+    private readonly bool ownsHttpClient;
+    private readonly Func<User, Guid[], IReadOnlyList<BaseItem>>? visibleItemsOverride;
+
+    private readonly List<PushSubscription> subscriptions = [];
+    private readonly HashSet<Guid> pendingItemIds = [];
+    private readonly SemaphoreSlim flushLock = new(1, 1);
+    private readonly CancellationTokenSource shutdownCts = new();
+    private CancellationTokenSource? debounceCts;
+    private bool started;
+    private bool disposed;
+
+    public PushNotificationService(
+        IApplicationPaths paths,
+        ILibraryManager library,
+        IUserManager users,
+        IUserDataManager userData,
+        IServerApplicationHost host,
+        ILogger<PushNotificationService> logger)
+        : this(
+            paths,
+            library,
+            users,
+            userData,
+            host,
+            logger,
+            DefaultRelayBaseUrl,
+            TimeSpan.FromSeconds(30),
+            CreateDefaultHttpClient(),
+            ownsHttpClient: true,
+            visibleItemsOverride: null)
+    {
+    }
+
+    internal PushNotificationService(
+        IApplicationPaths paths,
+        ILibraryManager library,
+        IUserManager users,
+        IUserDataManager userData,
+        IServerApplicationHost host,
+        ILogger<PushNotificationService> logger,
+        string relayBaseUrl,
+        TimeSpan debounceDelay,
+        HttpClient httpClient,
+        bool ownsHttpClient = false,
+        Func<User, Guid[], IReadOnlyList<BaseItem>>? visibleItemsOverride = null)
+    {
+        this.library = library;
+        this.users = users;
+        this.userData = userData;
+        this.host = host;
+        this.logger = logger;
+        storagePath = Path.Combine(paths.DataPath, "opal-push-subscriptions.json");
+        this.relayBaseUrl = relayBaseUrl.TrimEnd('/');
+        this.debounceDelay = debounceDelay;
+        this.httpClient = httpClient;
+        this.ownsHttpClient = ownsHttpClient;
+        this.visibleItemsOverride = visibleItemsOverride;
+        LoadFromDisk();
+    }
+
+    private static HttpClient CreateDefaultHttpClient() =>
+        new(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        lock (gate)
+        {
+            if (disposed || started) return Task.CompletedTask;
+            started = true;
+            library.ItemAdded += OnItemAdded;
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        Dispose();
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? cts;
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+            if (started)
+            {
+                library.ItemAdded -= OnItemAdded;
+                started = false;
+            }
+            cts = debounceCts;
+            debounceCts = null;
+            pendingItemIds.Clear();
+        }
+        cts?.Cancel();
+        cts?.Dispose();
+        shutdownCts.Cancel();
+        shutdownCts.Dispose();
+        flushLock.Dispose();
+        if (ownsHttpClient)
+        {
+            httpClient.Dispose();
+        }
+    }
+
+    public bool TryRegister(Guid userId, PushRegistrationRequest? request, out string error)
+    {
+        error = string.Empty;
+        if (userId == Guid.Empty)
+        {
+            error = "Invalid user.";
+            return false;
+        }
+        if (request is null)
+        {
+            error = "Request body is required.";
+            return false;
+        }
+
+        var deviceId = request.DeviceId?.Trim() ?? string.Empty;
+        if (!DeviceIdRegex().IsMatch(deviceId))
+        {
+            error = "Invalid deviceId.";
+            return false;
+        }
+
+        var channelId = request.ChannelId?.Trim() ?? string.Empty;
+        if (!ChannelIdRegex().IsMatch(channelId))
+        {
+            error = "Invalid channelId.";
+            return false;
+        }
+
+        var webhookSecret = request.WebhookSecret?.Trim() ?? string.Empty;
+        if (!WebhookSecretRegex().IsMatch(webhookSecret))
+        {
+            error = "Invalid webhookSecret.";
+            return false;
+        }
+
+        var rawScope = request.EpisodesScope?.Trim().ToLowerInvariant();
+        var scope = string.IsNullOrEmpty(rawScope) ? "watching" : rawScope;
+        if (scope is not ("watching" or "all"))
+        {
+            error = "Invalid episodesScope.";
+            return false;
+        }
+
+        lock (gate)
+        {
+            if (disposed)
+            {
+                error = "Service stopped.";
+                return false;
+            }
+
+            var existingIndex = subscriptions.FindIndex(s => s.UserId == userId && s.DeviceId == deviceId);
+            var entry = new PushSubscription
+            {
+                UserId = userId,
+                DeviceId = deviceId,
+                ChannelId = channelId,
+                WebhookSecret = webhookSecret,
+                NewEpisodes = request.NewEpisodes,
+                NewMovies = request.NewMovies,
+                NewShows = request.NewShows,
+                EpisodesScope = scope,
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+            };
+
+            if (existingIndex >= 0)
+            {
+                subscriptions[existingIndex] = entry;
+            }
+            else
+            {
+                subscriptions.Add(entry);
+                var userDevices = subscriptions
+                    .Where(s => s.UserId == userId)
+                    .OrderBy(s => s.UpdatedAtUtc)
+                    .ToList();
+                while (userDevices.Count > MaxDevicesPerUser)
+                {
+                    var oldest = userDevices[0];
+                    userDevices.RemoveAt(0);
+                    subscriptions.Remove(oldest);
+                }
+            }
+
+            SaveToDisk();
+        }
+
+        return true;
+    }
+
+    public bool Unregister(Guid userId, string? deviceId)
+    {
+        if (userId == Guid.Empty || string.IsNullOrWhiteSpace(deviceId)) return false;
+        var trimmed = deviceId.Trim();
+        lock (gate)
+        {
+            var removed = subscriptions.RemoveAll(s => s.UserId == userId && s.DeviceId == trimmed) > 0;
+            if (removed) SaveToDisk();
+            return removed;
+        }
+    }
+
+    public async Task<(int Sent, int Failed)> SendTestAsync(
+        Guid userId,
+        string? deviceId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<PushSubscription> targets;
+        lock (gate)
+        {
+            var trimmedDevice = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+            targets = subscriptions
+                .Where(s => s.UserId == userId && (trimmedDevice is null || s.DeviceId == trimmedDevice))
+                .GroupBy(s => s.ChannelId, StringComparer.Ordinal)
+                .Select(g => g.First())
+                .ToList();
+        }
+
+        if (targets.Count == 0) return (0, 0);
+
+        var sent = 0;
+        var failed = 0;
+        var staleChannels = new HashSet<string>(StringComparer.Ordinal);
+        var payload = new
+        {
+            kind = "test",
+            serverName = string.IsNullOrWhiteSpace(host.FriendlyName) ? "Jellyfin" : host.FriendlyName,
+        };
+
+        foreach (var target in targets)
+        {
+            var (ok, stale) = await PostToRelayAsync(target.ChannelId, target.WebhookSecret, payload, cancellationToken)
+                .ConfigureAwait(false);
+            if (ok) sent++;
+            else
+            {
+                failed++;
+                if (stale) staleChannels.Add(target.ChannelId);
+            }
+        }
+
+        PruneStaleChannels(staleChannels);
+        return (sent, failed);
+    }
+
+    private void OnItemAdded(object? sender, ItemChangeEventArgs args)
+    {
+        var item = args.Item;
+        if (item is null || item.IsVirtualItem) return;
+        if (item is not (Episode or Movie or Series)) return;
+
+        CancellationToken delayToken;
+        CancellationToken shutdownToken;
+        lock (gate)
+        {
+            if (disposed || subscriptions.Count == 0) return;
+            pendingItemIds.Add(item.Id);
+            debounceCts?.Cancel();
+            debounceCts?.Dispose();
+            debounceCts = new CancellationTokenSource();
+            delayToken = debounceCts.Token;
+            shutdownToken = shutdownCts.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (debounceDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(debounceDelay, delayToken).ConfigureAwait(false);
+                }
+                if (delayToken.IsCancellationRequested || shutdownToken.IsCancellationRequested) return;
+                await FlushPendingAsync(shutdownToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Failed to process Opal push batch");
+            }
+        }, CancellationToken.None);
+    }
+
+    internal async Task FlushPendingAsync(CancellationToken cancellationToken = default)
+    {
+        await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Guid[] candidateIds;
+            List<PushSubscription> snapshot;
+            lock (gate)
+            {
+                if (disposed || pendingItemIds.Count == 0 || subscriptions.Count == 0)
+                {
+                    pendingItemIds.Clear();
+                    return;
+                }
+                candidateIds = [.. pendingItemIds];
+                pendingItemIds.Clear();
+                snapshot = [.. subscriptions];
+            }
+
+            await FlushBatchAsync(candidateIds, snapshot, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            flushLock.Release();
+        }
+    }
+
+    private async Task FlushBatchAsync(
+        Guid[] candidateIds,
+        List<PushSubscription> snapshot,
+        CancellationToken cancellationToken)
+    {
+
+        var staleChannels = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var userGroup in snapshot.GroupBy(s => s.UserId))
+        {
+            if (cancellationToken.IsCancellationRequested) break;
+
+            var user = users.GetUserById(userGroup.Key);
+            if (user is null) continue;
+            var userDto = users.GetUserDto(user);
+            if (userDto?.Policy?.IsDisabled == true) continue;
+
+            var visibleItems = GetVisibleItems(user, candidateIds);
+            if (visibleItems.Count == 0) continue;
+
+            var unplayedMovies = new List<Movie>();
+            var visibleSeries = new List<Series>();
+            var episodesBySeries = new Dictionary<Guid, List<Episode>>();
+
+            foreach (var item in visibleItems)
+            {
+                if (item.IsVirtualItem) continue;
+                switch (item)
+                {
+                    case Movie movie when userData.GetUserData(user, movie)?.Played != true:
+                        unplayedMovies.Add(movie);
+                        break;
+                    case Series series:
+                        visibleSeries.Add(series);
+                        break;
+                    case Episode episode when episode.SeriesId != Guid.Empty && userData.GetUserData(user, episode)?.Played != true:
+                        if (!episodesBySeries.TryGetValue(episode.SeriesId, out var list))
+                        {
+                            list = [];
+                            episodesBySeries[episode.SeriesId] = list;
+                        }
+                        list.Add(episode);
+                        break;
+                }
+            }
+
+            var channels = userGroup.GroupBy(s => s.ChannelId, StringComparer.Ordinal).ToList();
+            if (channels.Count == 0) continue;
+
+            foreach (var seriesGroup in episodesBySeries)
+            {
+                var anyWantsEpisodes = channels.Any(ch => ch.Any(s => s.NewEpisodes));
+                if (!anyWantsEpisodes) continue;
+
+                var isWatchingSeries = IsWatchingOrFavouriteSeries(user, seriesGroup.Key);
+                var anyWantsAll = channels.Any(ch => ch.Any(s => s.NewEpisodes && s.EpisodesScope == "all"));
+                if (!isWatchingSeries && !anyWantsAll) continue;
+
+                var sortedEpisodes = seriesGroup.Value
+                    .OrderBy(e => e.ParentIndexNumber ?? 0)
+                    .ThenBy(e => e.IndexNumber ?? 0)
+                    .ToList();
+                var showName = ResolveSeriesName(seriesGroup.Key, sortedEpisodes[0]);
+                var episodePayloads = sortedEpisodes.Select(e => new
+                {
+                    itemId = e.Id.ToString("N"),
+                    name = e.Name,
+                    seasonNumber = e.ParentIndexNumber,
+                    episodeNumber = e.IndexNumber,
+                }).ToArray();
+
+                var payload = new
+                {
+                    kind = "episodes",
+                    seriesId = seriesGroup.Key.ToString("N"),
+                    title = showName,
+                    watchedSeries = isWatchingSeries,
+                    episodes = episodePayloads,
+                };
+
+                foreach (var ch in channels)
+                {
+                    if (!ch.Any(s => s.NewEpisodes && (s.EpisodesScope == "all" || isWatchingSeries)))
+                    {
+                        continue;
+                    }
+                    var rep = ch.First();
+                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (stale) staleChannels.Add(rep.ChannelId);
+                }
+            }
+
+            foreach (var movie in unplayedMovies)
+            {
+                var payload = new
+                {
+                    kind = "movie",
+                    itemId = movie.Id.ToString("N"),
+                    title = movie.Name,
+                    year = movie.ProductionYear,
+                };
+
+                foreach (var ch in channels)
+                {
+                    if (!ch.Any(s => s.NewMovies)) continue;
+                    var rep = ch.First();
+                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (stale) staleChannels.Add(rep.ChannelId);
+                }
+            }
+
+            foreach (var series in visibleSeries)
+            {
+                var payload = new
+                {
+                    kind = "series",
+                    itemId = series.Id.ToString("N"),
+                    title = series.Name,
+                    year = series.ProductionYear,
+                };
+
+                foreach (var ch in channels)
+                {
+                    if (!ch.Any(s => s.NewShows)) continue;
+                    var rep = ch.First();
+                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (stale) staleChannels.Add(rep.ChannelId);
+                }
+            }
+        }
+
+        PruneStaleChannels(staleChannels);
+    }
+
+    private IReadOnlyList<BaseItem> GetVisibleItems(User user, Guid[] candidateIds)
+    {
+        if (visibleItemsOverride is not null)
+        {
+            return visibleItemsOverride(user, candidateIds);
+        }
+
+        return library.GetUserRootFolder().GetItems(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            ItemIds = candidateIds,
+            IncludeItemTypes = PushKinds,
+            EnableTotalRecordCount = false,
+        }).Items;
+    }
+
+    private bool IsWatchingOrFavouriteSeries(User user, Guid seriesId)
+    {
+        var series = library.GetItemById(seriesId);
+        if (series is not null && userData.GetUserData(user, series)?.IsFavorite == true)
+        {
+            return true;
+        }
+
+        var played = library.GetItemsResult(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            AncestorIds = [seriesId],
+            IncludeItemTypes = [BaseItemKind.Episode],
+            IsPlayed = true,
+            Limit = 1,
+            EnableTotalRecordCount = false,
+        }).Items;
+        if (played.Count > 0) return true;
+
+        var resumable = library.GetItemsResult(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            AncestorIds = [seriesId],
+            IncludeItemTypes = [BaseItemKind.Episode],
+            IsResumable = true,
+            Limit = 1,
+            EnableTotalRecordCount = false,
+        }).Items;
+        return resumable.Count > 0;
+    }
+
+    private string ResolveSeriesName(Guid seriesId, Episode sample)
+    {
+        if (!string.IsNullOrWhiteSpace(sample.SeriesName))
+        {
+            return sample.SeriesName.Trim();
+        }
+        var series = library.GetItemById(seriesId);
+        if (series is not null && !string.IsNullOrWhiteSpace(series.Name))
+        {
+            return series.Name.Trim();
+        }
+        return "TV show";
+    }
+
+    private async Task<(bool Ok, bool Stale)> PostToRelayAsync(
+        string channelId,
+        string webhookSecret,
+        object payload,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var uri = $"{relayBaseUrl}/v1/hook/companion/{Uri.EscapeDataString(channelId)}/{Uri.EscapeDataString(webhookSecret)}";
+            using var response = await httpClient.PostAsJsonAsync(uri, payload, JsonOptions, cancellationToken)
+                .ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
+            {
+                return (true, false);
+            }
+            var stale = response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone;
+            return (false, stale);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return (false, false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Opal push relay delivery failed for channel {ChannelId}", channelId);
+            return (false, false);
+        }
+    }
+
+    private void PruneStaleChannels(HashSet<string> staleChannels)
+    {
+        if (staleChannels.Count == 0) return;
+        lock (gate)
+        {
+            var removed = subscriptions.RemoveAll(s => staleChannels.Contains(s.ChannelId)) > 0;
+            if (removed) SaveToDisk();
+        }
+    }
+
+    private void LoadFromDisk()
+    {
+        try
+        {
+            if (!File.Exists(storagePath)) return;
+            var json = File.ReadAllText(storagePath);
+            var loaded = JsonSerializer.Deserialize<List<PushSubscription>>(json, JsonOptions);
+            if (loaded is not null)
+            {
+                subscriptions.AddRange(loaded);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            logger.LogDebug(ex, "Could not load Opal push subscriptions");
+        }
+    }
+
+    private void SaveToDisk()
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(storagePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+            var temp = storagePath + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(subscriptions, JsonOptions));
+            File.Move(temp, storagePath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogDebug(ex, "Could not persist Opal push subscriptions");
+        }
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9._:-]{1,128}$")]
+    private static partial Regex DeviceIdRegex();
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{8,128}$")]
+    private static partial Regex ChannelIdRegex();
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{16,256}$")]
+    private static partial Regex WebhookSecretRegex();
+}

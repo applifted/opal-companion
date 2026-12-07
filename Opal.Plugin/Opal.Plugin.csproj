@@ -8,6 +8,9 @@
     <FileVersion>1.0.0.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Opal.Plugin.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <!-- Build against the oldest supported server so every Jellyfin 12.x can load the plugin.
          Jellyfin provides these assemblies at runtime, so they're never copied to the output. -->

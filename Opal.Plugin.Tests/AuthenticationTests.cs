@@ -1,10 +1,12 @@
 using Opal.Plugin;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.TV;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using System.Security.Claims;
 using Xunit;
@@ -15,18 +17,45 @@ public sealed class AuthenticationTests
     [InlineData(null)]
     [InlineData("not-a-user")]
     [InlineData("00000000-0000-0000-0000-000000000000")]
-    public void CallerWithoutUserCannotReadAnyEndpoint(string? id)
+    public async Task CallerWithoutUserCannotReadOrMutateAnyEndpoint(string? id)
     {
         var users = new Mock<IUserManager>(MockBehavior.Strict);
         var library = new Mock<ILibraryManager>(MockBehavior.Strict);
-        var paths = new Mock<IApplicationPaths>(); paths.SetupGet(p => p.DataPath).Returns(Path.GetTempPath());
-        using var journal = new ChangeJournal(paths.Object, library.Object, new Mock<IUserDataManager>().Object);
-        var controller = new OpalController(users.Object, library.Object, new Mock<IDtoService>().Object,
-            new Mock<ITVSeriesManager>().Object, new Mock<IUserViewManager>().Object, journal);
-        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
-            User = new ClaimsPrincipal(new ClaimsIdentity(id is null ? [] : [new Claim("Jellyfin-UserId", id)], "test")) } };
+        var userData = new Mock<IUserDataManager>(MockBehavior.Strict);
+        var host = new Mock<IServerApplicationHost>(MockBehavior.Strict);
+        var paths = new Mock<IApplicationPaths>();
+        paths.SetupGet(p => p.DataPath).Returns(Path.GetTempPath());
+        using var journal = new ChangeJournal(paths.Object, library.Object, userData.Object);
+        using var push = new PushNotificationService(
+            paths.Object,
+            library.Object,
+            users.Object,
+            userData.Object,
+            host.Object,
+            NullLogger<PushNotificationService>.Instance);
+
+        var controller = new OpalController(
+            users.Object,
+            library.Object,
+            new Mock<IDtoService>().Object,
+            new Mock<ITVSeriesManager>().Object,
+            new Mock<IUserViewManager>().Object,
+            journal,
+            push);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(
+                    new ClaimsIdentity(id is null ? [] : [new Claim("Jellyfin-UserId", id)], "test")),
+            },
+        };
+
         Assert.IsType<UnauthorizedResult>(controller.Capabilities());
         Assert.IsType<UnauthorizedResult>(controller.Home());
         Assert.IsType<UnauthorizedResult>(controller.Changes());
+        Assert.IsType<UnauthorizedResult>(controller.RegisterPush(new PushRegistrationRequest()));
+        Assert.IsType<UnauthorizedResult>(controller.UnregisterPush("device-1"));
+        Assert.IsType<UnauthorizedResult>(await controller.TestPush());
     }
 }
