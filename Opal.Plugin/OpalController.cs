@@ -84,9 +84,12 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     {
         var user = CurrentUser;
         if (user is null) return Unauthorized();
-        return push.TryRegister(user.Id, request, out var error)
-            ? Ok(new { Registered = true })
-            : BadRequest(new { Error = error });
+        return push.Register(user.Id, request, out var error) switch
+        {
+            PushMutationStatus.Ok => Ok(new { Registered = true }),
+            PushMutationStatus.InvalidInput => BadRequest(new { Error = error }),
+            _ => StatusCode(500, new { Error = error }),
+        };
     }
 
     [HttpDelete("Push/Register")]
@@ -95,7 +98,12 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         var user = CurrentUser;
         if (user is null) return Unauthorized();
         if (string.IsNullOrWhiteSpace(deviceId)) return BadRequest(new { Error = "deviceId is required." });
-        return Ok(new { Removed = push.Unregister(user.Id, deviceId) });
+        return push.TryUnregister(user.Id, deviceId, out var removed, out var error) switch
+        {
+            PushMutationStatus.Ok => Ok(new { Removed = removed }),
+            PushMutationStatus.InvalidInput => BadRequest(new { Error = error }),
+            _ => StatusCode(500, new { Error = error }),
+        };
     }
 
     [HttpPost("Push/Test")]

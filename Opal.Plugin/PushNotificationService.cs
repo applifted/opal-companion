@@ -2,8 +2,10 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -39,6 +41,14 @@ public sealed class PushSubscription
     public DateTimeOffset UpdatedAtUtc { get; set; }
 }
 
+public enum PushMutationStatus
+{
+    Ok,
+    InvalidInput,
+    Stopped,
+    StorageError,
+}
+
 public sealed partial class PushNotificationService : IHostedService, IDisposable
 {
     public const string DefaultRelayBaseUrl = "https://opal-push-relay.sajadxabedi.workers.dev";
@@ -56,17 +66,24 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     private readonly string storagePath;
     private readonly string relayBaseUrl;
     private readonly TimeSpan debounceDelay;
+    private readonly TimeSpan maxFlushDelay;
     private readonly HttpClient httpClient;
     private readonly bool ownsHttpClient;
-    private readonly Func<User, Guid[], IReadOnlyList<BaseItem>>? visibleItemsOverride;
+    private readonly Func<BaseItem, User, bool> standaloneVisibilityCheck;
 
     private readonly List<PushSubscription> subscriptions = [];
     private readonly HashSet<Guid> pendingItemIds = [];
     private readonly SemaphoreSlim flushLock = new(1, 1);
     private readonly CancellationTokenSource shutdownCts = new();
     private CancellationTokenSource? debounceCts;
+    private CancellationTokenSource? shutdownDebounceCts;
+    private DateTimeOffset? firstPendingUtc;
+    private DateTimeOffset? scheduledDeadlineUtc;
+    private int activeWorkerCount;
+    private TaskCompletionSource? workersDrainedTcs;
     private bool started;
     private bool disposed;
+    private bool resourcesDisposed;
 
     public PushNotificationService(
         IApplicationPaths paths,
@@ -84,9 +101,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             logger,
             DefaultRelayBaseUrl,
             TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(120),
             CreateDefaultHttpClient(),
             ownsHttpClient: true,
-            visibleItemsOverride: null)
+            standaloneVisibilityCheck: null)
     {
     }
 
@@ -99,9 +117,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         ILogger<PushNotificationService> logger,
         string relayBaseUrl,
         TimeSpan debounceDelay,
+        TimeSpan? maxFlushDelay,
         HttpClient httpClient,
         bool ownsHttpClient = false,
-        Func<User, Guid[], IReadOnlyList<BaseItem>>? visibleItemsOverride = null)
+        Func<BaseItem, User, bool>? standaloneVisibilityCheck = null)
     {
         this.library = library;
         this.users = users;
@@ -110,10 +129,14 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         this.logger = logger;
         storagePath = Path.Combine(paths.DataPath, "opal-push-subscriptions.json");
         this.relayBaseUrl = relayBaseUrl.TrimEnd('/');
-        this.debounceDelay = debounceDelay;
+        this.debounceDelay = debounceDelay < TimeSpan.Zero ? TimeSpan.Zero : debounceDelay;
+        var defaultMax = this.debounceDelay > TimeSpan.Zero
+            ? TimeSpan.FromTicks(this.debounceDelay.Ticks * 4)
+            : TimeSpan.FromSeconds(120);
+        this.maxFlushDelay = maxFlushDelay is { } cap && cap >= this.debounceDelay ? cap : defaultMax;
         this.httpClient = httpClient;
         this.ownsHttpClient = ownsHttpClient;
-        this.visibleItemsOverride = visibleItemsOverride;
+        this.standaloneVisibilityCheck = standaloneVisibilityCheck ?? (static (item, user) => item.IsVisibleStandalone(user));
         LoadFromDisk();
     }
 
@@ -134,31 +157,86 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
-        Dispose();
-        return Task.CompletedTask;
+        var waitTask = BeginShutdown();
+        try
+        {
+            await waitTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+        DisposeSharedResources();
     }
 
     public void Dispose()
     {
+        var waitTask = BeginShutdown();
+        try
+        {
+            waitTask.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch (AggregateException)
+        {
+        }
+        DisposeSharedResources();
+    }
+
+    private Task BeginShutdown()
+    {
         CancellationTokenSource? cts;
+        Task waitTask;
         lock (gate)
         {
-            if (disposed) return;
-            disposed = true;
-            if (started)
+            if (!disposed)
             {
-                library.ItemAdded -= OnItemAdded;
-                started = false;
+                disposed = true;
+                if (started)
+                {
+                    library.ItemAdded -= OnItemAdded;
+                    started = false;
+                }
+                pendingItemIds.Clear();
+                firstPendingUtc = null;
+                scheduledDeadlineUtc = null;
             }
             cts = debounceCts;
             debounceCts = null;
-            pendingItemIds.Clear();
+            if (cts is not null)
+            {
+                shutdownDebounceCts = cts;
+            }
+            waitTask = activeWorkerCount == 0
+                ? Task.CompletedTask
+                : (workersDrainedTcs?.Task ?? Task.CompletedTask);
         }
+
         cts?.Cancel();
-        cts?.Dispose();
-        shutdownCts.Cancel();
+        try
+        {
+            shutdownCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        return waitTask;
+    }
+
+    private void DisposeSharedResources()
+    {
+        CancellationTokenSource? pendingDebounce;
+        lock (gate)
+        {
+            if (resourcesDisposed) return;
+            resourcesDisposed = true;
+            pendingDebounce = shutdownDebounceCts;
+            shutdownDebounceCts = null;
+        }
+        pendingDebounce?.Dispose();
         shutdownCts.Dispose();
         flushLock.Dispose();
         if (ownsHttpClient)
@@ -169,37 +247,43 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
     public bool TryRegister(Guid userId, PushRegistrationRequest? request, out string error)
     {
+        var status = Register(userId, request, out error);
+        return status == PushMutationStatus.Ok;
+    }
+
+    public PushMutationStatus Register(Guid userId, PushRegistrationRequest? request, out string error)
+    {
         error = string.Empty;
         if (userId == Guid.Empty)
         {
             error = "Invalid user.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
         if (request is null)
         {
             error = "Request body is required.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
 
         var deviceId = request.DeviceId?.Trim() ?? string.Empty;
         if (!DeviceIdRegex().IsMatch(deviceId))
         {
             error = "Invalid deviceId.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
 
         var channelId = request.ChannelId?.Trim() ?? string.Empty;
         if (!ChannelIdRegex().IsMatch(channelId))
         {
             error = "Invalid channelId.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
 
         var webhookSecret = request.WebhookSecret?.Trim() ?? string.Empty;
         if (!WebhookSecretRegex().IsMatch(webhookSecret))
         {
             error = "Invalid webhookSecret.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
 
         var rawScope = request.EpisodesScope?.Trim().ToLowerInvariant();
@@ -207,7 +291,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         if (scope is not ("watching" or "all"))
         {
             error = "Invalid episodesScope.";
-            return false;
+            return PushMutationStatus.InvalidInput;
         }
 
         lock (gate)
@@ -215,10 +299,11 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             if (disposed)
             {
                 error = "Service stopped.";
-                return false;
+                return PushMutationStatus.Stopped;
             }
 
-            var existingIndex = subscriptions.FindIndex(s => s.UserId == userId && s.DeviceId == deviceId);
+            var updated = new List<PushSubscription>(subscriptions);
+            var existingIndex = updated.FindIndex(s => s.UserId == userId && s.DeviceId == deviceId);
             var entry = new PushSubscription
             {
                 UserId = userId,
@@ -234,12 +319,12 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
             if (existingIndex >= 0)
             {
-                subscriptions[existingIndex] = entry;
+                updated[existingIndex] = entry;
             }
             else
             {
-                subscriptions.Add(entry);
-                var userDevices = subscriptions
+                updated.Add(entry);
+                var userDevices = updated
                     .Where(s => s.UserId == userId)
                     .OrderBy(s => s.UpdatedAtUtc)
                     .ToList();
@@ -247,25 +332,59 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 {
                     var oldest = userDevices[0];
                     userDevices.RemoveAt(0);
-                    subscriptions.Remove(oldest);
+                    updated.Remove(oldest);
                 }
             }
 
-            SaveToDisk();
-        }
+            if (!TrySaveToDisk(updated, out error))
+            {
+                return PushMutationStatus.StorageError;
+            }
 
-        return true;
+            subscriptions.Clear();
+            subscriptions.AddRange(updated);
+            return PushMutationStatus.Ok;
+        }
     }
 
-    public bool Unregister(Guid userId, string? deviceId)
+    public bool Unregister(Guid userId, string? deviceId) =>
+        TryUnregister(userId, deviceId, out var removed, out _) == PushMutationStatus.Ok && removed;
+
+    public PushMutationStatus TryUnregister(Guid userId, string? deviceId, out bool removed, out string error)
     {
-        if (userId == Guid.Empty || string.IsNullOrWhiteSpace(deviceId)) return false;
+        removed = false;
+        error = string.Empty;
+        if (userId == Guid.Empty || string.IsNullOrWhiteSpace(deviceId))
+        {
+            error = "deviceId is required.";
+            return PushMutationStatus.InvalidInput;
+        }
+
         var trimmed = deviceId.Trim();
         lock (gate)
         {
-            var removed = subscriptions.RemoveAll(s => s.UserId == userId && s.DeviceId == trimmed) > 0;
-            if (removed) SaveToDisk();
-            return removed;
+            if (disposed)
+            {
+                error = "Service stopped.";
+                return PushMutationStatus.Stopped;
+            }
+
+            var updated = new List<PushSubscription>(subscriptions);
+            removed = updated.RemoveAll(s => s.UserId == userId && s.DeviceId == trimmed) > 0;
+            if (!removed)
+            {
+                return PushMutationStatus.Ok;
+            }
+
+            if (!TrySaveToDisk(updated, out error))
+            {
+                removed = false;
+                return PushMutationStatus.StorageError;
+            }
+
+            subscriptions.Clear();
+            subscriptions.AddRange(updated);
+            return PushMutationStatus.Ok;
         }
     }
 
@@ -298,14 +417,21 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
         foreach (var target in targets)
         {
-            var (ok, stale) = await PostToRelayAsync(target.ChannelId, target.WebhookSecret, payload, cancellationToken)
-                .ConfigureAwait(false);
-            if (ok) sent++;
-            else
+            var (rSent, rFailed, stale) = await PostToRelayAsync(
+                target.ChannelId,
+                target.WebhookSecret,
+                payload,
+                cancellationToken).ConfigureAwait(false);
+            sent += rSent;
+            if (rFailed > 0)
             {
-                failed++;
-                if (stale) staleChannels.Add(target.ChannelId);
+                failed += rFailed;
             }
+            else if (rSent == 0)
+            {
+                failed += 1;
+            }
+            if (stale) staleChannels.Add(target.ChannelId);
         }
 
         PruneStaleChannels(staleChannels);
@@ -320,24 +446,48 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
         CancellationToken delayToken;
         CancellationToken shutdownToken;
+        TimeSpan effectiveDelay;
         lock (gate)
         {
             if (disposed || subscriptions.Count == 0) return;
-            pendingItemIds.Add(item.Id);
+
+            var nowUtc = DateTimeOffset.UtcNow;
+            if (pendingItemIds.Add(item.Id) && firstPendingUtc is null)
+            {
+                firstPendingUtc = nowUtc;
+            }
+
+            // Do not keep postponing once an earlier timer has reached its maximum flush deadline.
+            if (scheduledDeadlineUtc is { } activeDeadline && activeDeadline <= nowUtc)
+            {
+                return;
+            }
+
+            var maxDeadline = (firstPendingUtc ?? nowUtc) + maxFlushDelay;
+            var desiredFireAt = nowUtc + debounceDelay <= maxDeadline ? nowUtc + debounceDelay : maxDeadline;
+            effectiveDelay = desiredFireAt > nowUtc ? desiredFireAt - nowUtc : TimeSpan.Zero;
+            scheduledDeadlineUtc = desiredFireAt;
+
             debounceCts?.Cancel();
             debounceCts?.Dispose();
             debounceCts = new CancellationTokenSource();
             delayToken = debounceCts.Token;
             shutdownToken = shutdownCts.Token;
+
+            activeWorkerCount++;
+            if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+            {
+                workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
 
         _ = Task.Run(async () =>
         {
             try
             {
-                if (debounceDelay > TimeSpan.Zero)
+                if (effectiveDelay > TimeSpan.Zero)
                 {
-                    await Task.Delay(debounceDelay, delayToken).ConfigureAwait(false);
+                    await Task.Delay(effectiveDelay, delayToken).ConfigureAwait(false);
                 }
                 if (delayToken.IsCancellationRequested || shutdownToken.IsCancellationRequested) return;
                 await FlushPendingAsync(shutdownToken).ConfigureAwait(false);
@@ -349,11 +499,24 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             {
                 logger.LogDebug(ex, "Failed to process Opal push batch");
             }
+            finally
+            {
+                lock (gate)
+                {
+                    activeWorkerCount--;
+                    if (activeWorkerCount == 0)
+                    {
+                        workersDrainedTcs?.TrySetResult();
+                    }
+                }
+            }
         }, CancellationToken.None);
     }
 
     internal async Task FlushPendingAsync(CancellationToken cancellationToken = default)
     {
+        if (disposed) return;
+
         await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -364,10 +527,14 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 if (disposed || pendingItemIds.Count == 0 || subscriptions.Count == 0)
                 {
                     pendingItemIds.Clear();
+                    firstPendingUtc = null;
+                    scheduledDeadlineUtc = null;
                     return;
                 }
                 candidateIds = [.. pendingItemIds];
                 pendingItemIds.Clear();
+                firstPendingUtc = null;
+                scheduledDeadlineUtc = null;
                 snapshot = [.. subscriptions];
             }
 
@@ -384,7 +551,6 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         List<PushSubscription> snapshot,
         CancellationToken cancellationToken)
     {
-
         var staleChannels = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var userGroup in snapshot.GroupBy(s => s.UserId))
@@ -394,7 +560,12 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             var user = users.GetUserById(userGroup.Key);
             if (user is null) continue;
             var userDto = users.GetUserDto(user);
-            if (userDto?.Policy?.IsDisabled == true) continue;
+            if (user.HasPermission(PermissionKind.IsDisabled)
+                || userDto?.Policy?.IsDisabled == true
+                || !user.IsParentalScheduleAllowed())
+            {
+                continue;
+            }
 
             var visibleItems = GetVisibleItems(user, candidateIds);
             if (visibleItems.Count == 0) continue;
@@ -466,7 +637,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         continue;
                     }
                     var rep = ch.First();
-                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
@@ -486,7 +657,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 {
                     if (!ch.Any(s => s.NewMovies)) continue;
                     var rep = ch.First();
-                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
@@ -506,7 +677,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 {
                     if (!ch.Any(s => s.NewShows)) continue;
                     var rep = ch.First();
-                    var (_, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
+                    var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
@@ -518,24 +689,109 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
     private IReadOnlyList<BaseItem> GetVisibleItems(User user, Guid[] candidateIds)
     {
-        if (visibleItemsOverride is not null)
-        {
-            return visibleItemsOverride(user, candidateIds);
-        }
+        if (candidateIds.Length == 0) return [];
 
-        return library.GetUserRootFolder().GetItems(new InternalItemsQuery(user)
+        var userRoot = library.GetUserRootFolder();
+        if (userRoot is null) return [];
+
+        // Intersect with the user's authorised library folders because passing explicit ItemIds to
+        // InternalItemsQuery can bypass top-level library scoping inside Jellyfin's item query.
+        var allowedLibraries = userRoot.GetChildren(user, true)
+            .OfType<Folder>()
+            .Select(f => f.Id)
+            .ToArray();
+        if (allowedLibraries.Length == 0) return [];
+        var allowedSet = allowedLibraries.ToHashSet();
+
+        var queryResult = library.GetItemsResult(new InternalItemsQuery(user)
         {
             Recursive = true,
+            AncestorIds = allowedLibraries,
             ItemIds = candidateIds,
             IncludeItemTypes = PushKinds,
+            IsVirtualItem = false,
             EnableTotalRecordCount = false,
         }).Items;
+
+        if (queryResult.Count == 0) return [];
+
+        var result = new List<BaseItem>(queryResult.Count);
+        foreach (var item in queryResult)
+        {
+            if (item.IsVirtualItem) continue;
+            if (!IsInAllowedLibraries(item, allowedSet)) continue;
+            if (!IsStandaloneItemVisible(item, user)) continue;
+            result.Add(item);
+        }
+        return result;
+    }
+
+    private bool IsInAllowedLibraries(BaseItem item, HashSet<Guid> allowedLibraries)
+    {
+        if (ContainsAnyFolder(library.GetCollectionFolders(item), allowedLibraries))
+        {
+            return true;
+        }
+
+        var topParent = item.GetTopParent();
+        if (topParent is not null && allowedLibraries.Contains(topParent.Id))
+        {
+            return true;
+        }
+
+        if (item.ParentId != Guid.Empty && allowedLibraries.Contains(item.ParentId))
+        {
+            return true;
+        }
+
+        if (item is Episode episode && episode.SeriesId != Guid.Empty && library.GetItemById(episode.SeriesId) is { } series)
+        {
+            if (ContainsAnyFolder(library.GetCollectionFolders(series), allowedLibraries))
+            {
+                return true;
+            }
+            var seriesTop = series.GetTopParent();
+            if (seriesTop is not null && allowedLibraries.Contains(seriesTop.Id))
+            {
+                return true;
+            }
+            if (series.ParentId != Guid.Empty && allowedLibraries.Contains(series.ParentId))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsAnyFolder(List<Folder>? folders, HashSet<Guid> allowedLibraries)
+    {
+        if (folders is null || folders.Count == 0) return false;
+        foreach (var folder in folders)
+        {
+            if (allowedLibraries.Contains(folder.Id)) return true;
+        }
+        return false;
+    }
+
+    private bool IsStandaloneItemVisible(BaseItem item, User user)
+    {
+        if (!standaloneVisibilityCheck(item, user))
+        {
+            return false;
+        }
+        if (item is Episode episode && episode.SeriesId != Guid.Empty && library.GetItemById(episode.SeriesId) is { } series)
+        {
+            return standaloneVisibilityCheck(series, user);
+        }
+        return true;
     }
 
     private bool IsWatchingOrFavouriteSeries(User user, Guid seriesId)
     {
         var series = library.GetItemById(seriesId);
-        if (series is not null && userData.GetUserData(user, series)?.IsFavorite == true)
+        if (series is not null && userData.GetUserData(user, series) is { } seriesData
+            && (seriesData.IsFavorite || seriesData.Played))
         {
             return true;
         }
@@ -577,7 +833,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         return "TV show";
     }
 
-    private async Task<(bool Ok, bool Stale)> PostToRelayAsync(
+    private sealed class RelayResponseSummary
+    {
+        public int Sent { get; set; }
+        public int Failed { get; set; }
+    }
+
+    private async Task<(int Sent, int Failed, bool Stale)> PostToRelayAsync(
         string channelId,
         string webhookSecret,
         object payload,
@@ -590,19 +852,32 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 .ConfigureAwait(false);
             if (response.IsSuccessStatusCode)
             {
-                return (true, false);
+                try
+                {
+                    var summary = await response.Content
+                        .ReadFromJsonAsync<RelayResponseSummary>(JsonOptions, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (summary is not null)
+                    {
+                        return (Math.Max(0, summary.Sent), Math.Max(0, summary.Failed), false);
+                    }
+                }
+                catch (JsonException)
+                {
+                }
+                return (0, 0, false);
             }
             var stale = response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone;
-            return (false, stale);
+            return (0, 1, stale);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return (false, false);
+            return (0, 1, false);
         }
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Opal push relay delivery failed for channel {ChannelId}", channelId);
-            return (false, false);
+            return (0, 1, false);
         }
     }
 
@@ -611,8 +886,15 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         if (staleChannels.Count == 0) return;
         lock (gate)
         {
-            var removed = subscriptions.RemoveAll(s => staleChannels.Contains(s.ChannelId)) > 0;
-            if (removed) SaveToDisk();
+            if (disposed) return;
+            var updated = new List<PushSubscription>(subscriptions);
+            var removed = updated.RemoveAll(s => staleChannels.Contains(s.ChannelId)) > 0;
+            if (!removed) return;
+            if (TrySaveToDisk(updated, out _))
+            {
+                subscriptions.Clear();
+                subscriptions.AddRange(updated);
+            }
         }
     }
 
@@ -634,8 +916,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         }
     }
 
-    private void SaveToDisk()
+    private bool TrySaveToDisk(IReadOnlyList<PushSubscription> snapshot, out string error)
     {
+        error = string.Empty;
+        string? temp = null;
         try
         {
             var directory = Path.GetDirectoryName(storagePath);
@@ -643,13 +927,21 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             {
                 Directory.CreateDirectory(directory);
             }
-            var temp = storagePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(subscriptions, JsonOptions));
+            temp = $"{storagePath}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(snapshot, JsonOptions));
             File.Move(temp, storagePath, overwrite: true);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             logger.LogDebug(ex, "Could not persist Opal push subscriptions");
+            if (temp is not null)
+            {
+                try { File.Delete(temp); }
+                catch { }
+            }
+            error = "Could not persist push subscription.";
+            return false;
         }
     }
 

@@ -11,7 +11,7 @@ All endpoints require the normal Jellyfin authenticated **user** session. The us
 * `DELETE /Opal/Push/Register?deviceId=…` → removes the calling user's device registration.
 * `POST /Opal/Push/Test` → sends a test notification through the push relay for the calling user's registered channel(s).
 
-For push delivery, the plugin posts arrival batches exclusively to Opal's fixed HTTPS relay endpoint (`https://opal-push-relay.sajadxabedi.workers.dev`); callers never supply arbitrary outbound URLs. Events are debounced briefly so metadata finishes populating and multi-episode imports arrive as a single notification, filtered strictly through the user's authorised library view and watch/favourite history.
+For push delivery, the plugin posts arrival batches exclusively to Opal's fixed HTTPS relay endpoint (`https://opal-push-relay.sajadxabedi.workers.dev`); callers never supply arbitrary outbound URLs. Events are debounced briefly (with a bounded maximum wait during continuous library imports) so metadata finishes populating and multi-episode imports arrive as a single notification, filtered strictly through the user's authorised library folders, standalone item visibility, parental schedule, and watch/favourite history. Registration and removal persist atomically before acknowledging success.
 
 Omitting the cursor returns an empty bootstrap page with `ResetRequired=true` and a cursor captured **before** an authorised standard catalogue inventory. After inventory, replay from that cursor to catch concurrent changes. Never replace a local inventory from an incomplete page. Clients commit each page and its new cursor atomically; replay is safe.
 
