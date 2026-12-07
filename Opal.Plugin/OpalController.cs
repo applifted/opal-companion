@@ -33,13 +33,17 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     [HttpGet("Capabilities")]
     public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true, Push = true });
 
+    // The fields Opal stores for a list item, so Home rows can replace its standard Home requests.
+    internal static DtoOptions HomeOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+        ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
+
     [HttpGet("Home")]
     public IActionResult Home([FromQuery] int limit = 24)
     {
         var user = CurrentUser;
         if (user is null) return Unauthorized();
         limit = Math.Clamp(limit, 1, 50);
-        var options = new DtoOptions { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated], EnableUserData = true };
+        var options = HomeOptions;
         var excluded = user.GetPreferenceValues<Guid>(PreferenceKind.LatestItemExcludes);
         var ancestors = excluded.Length == 0 ? Array.Empty<Guid>() : library.GetUserRootFolder().GetChildren(user, true)
             .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
