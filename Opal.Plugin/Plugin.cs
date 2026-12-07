@@ -22,5 +22,7 @@ public sealed class Services : IPluginServiceRegistrator
     {
         services.AddSingleton<ChangeJournal>();
         services.AddSingleton<IHostedService>(p => p.GetRequiredService<ChangeJournal>());
+        services.AddSingleton<PushNotificationService>();
+        services.AddSingleton<IHostedService>(p => p.GetRequiredService<PushNotificationService>());
     }
 }

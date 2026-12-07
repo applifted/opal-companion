@@ -21,7 +21,7 @@ namespace Opal.Plugin;
 
 [ApiController, Authorize, Route("Opal")]
 public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
-    ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal) : ControllerBase
+    ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal, PushNotificationService push) : ControllerBase
 {
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
     private static DtoOptions Options => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
@@ -31,7 +31,7 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         ? users.GetUserById(id) : null;
 
     [HttpGet("Capabilities")]
-    public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true });
+    public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true, Push = true });
 
     [HttpGet("Home")]
     public IActionResult Home([FromQuery] int limit = 24)
@@ -77,5 +77,41 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
                 RemovedIds = batch.Ids.Where(id => !visible.Contains(id)).Select(id => id.ToString("N")).ToArray() });
         }
         catch (CursorExpiredException) { return StatusCode(410); }
+    }
+
+    [HttpPost("Push/Register")]
+    public IActionResult RegisterPush([FromBody] PushRegistrationRequest? request)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        return push.Register(user.Id, request, out var error) switch
+        {
+            PushMutationStatus.Ok => Ok(new { Registered = true }),
+            PushMutationStatus.InvalidInput => BadRequest(new { Error = error }),
+            _ => StatusCode(500, new { Error = error }),
+        };
+    }
+
+    [HttpDelete("Push/Register")]
+    public IActionResult UnregisterPush([FromQuery] string? deviceId)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        if (string.IsNullOrWhiteSpace(deviceId)) return BadRequest(new { Error = "deviceId is required." });
+        return push.TryUnregister(user.Id, deviceId, out var removed, out var error) switch
+        {
+            PushMutationStatus.Ok => Ok(new { Removed = removed }),
+            PushMutationStatus.InvalidInput => BadRequest(new { Error = error }),
+            _ => StatusCode(500, new { Error = error }),
+        };
+    }
+
+    [HttpPost("Push/Test")]
+    public async Task<IActionResult> TestPush([FromQuery] string? deviceId = null, CancellationToken cancellationToken = default)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var (sent, failed) = await push.SendTestAsync(user.Id, deviceId, cancellationToken).ConfigureAwait(false);
+        return Ok(new { Sent = sent, Failed = failed });
     }
 }
