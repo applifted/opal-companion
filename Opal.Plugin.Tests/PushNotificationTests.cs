@@ -680,7 +680,7 @@ public sealed class PushNotificationTests : IDisposable
     [Fact]
     public async Task CancelledStopAsyncDefersDisposalDuringActiveSendTestAsync()
     {
-        var ownedClient = new HttpClient(handler);
+        var ownedClient = new TrackingHttpClient(handler);
         using var service = new PushNotificationService(
             paths.Object,
             library.Object,
@@ -718,15 +718,30 @@ public sealed class PushNotificationTests : IDisposable
         await service.StopAsync(expiredStop.Token);
 
         // HTTP client must remain alive while SendTestAsync is still running.
-        _ = ownedClient.Timeout;
+        Assert.False(ownedClient.IsDisposed);
 
         releaseHttp.TrySetResult();
         await sendTask;
 
         // Shared resources are now disposed once SendTestAsync finishes.
+        Assert.True(ownedClient.IsDisposed);
         Assert.Throws<ObjectDisposedException>(() => _ = ownedClient.Timeout = TimeSpan.FromSeconds(5));
         var (lateSent, lateFailed) = await service.SendTestAsync(userId);
         Assert.Equal((0, 0), (lateSent, lateFailed));
+    }
+
+    private sealed class TrackingHttpClient(HttpMessageHandler handler) : HttpClient(handler)
+    {
+        public bool IsDisposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                IsDisposed = true;
+            }
+            base.Dispose(disposing);
+        }
     }
 
     private static async Task WaitForAsync(Func<bool> condition)
