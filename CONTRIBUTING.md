@@ -4,7 +4,7 @@ Thanks for helping improve Opal Companion.
 
 ## Before you start
 
-- For bugs, [open an issue](https://github.com/applifted/opal-jellyfin-plugin/issues/new/choose) with your Jellyfin and plugin versions.
+- For bugs, [open an issue](https://github.com/applifted/opal-companion/issues/new/choose) with your Jellyfin and plugin versions.
 - For new features or larger changes, open an issue first so we can agree on the approach. Opal's client depends on the protocol in [docs/protocol.md](docs/protocol.md), so changes there need care.
 - Report security issues privately, as described in [SECURITY.md](SECURITY.md).
 

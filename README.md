@@ -4,7 +4,7 @@
 
 **Faster library syncing for the Opal app.**
 
-[![Build and test](https://github.com/applifted/opal-jellyfin-plugin/actions/workflows/build.yml/badge.svg)](https://github.com/applifted/opal-jellyfin-plugin/actions/workflows/build.yml)
+[![Build and test](https://github.com/applifted/opal-companion/actions/workflows/build.yml/badge.svg)](https://github.com/applifted/opal-companion/actions/workflows/build.yml)
 [![Licence: GPL v3](https://img.shields.io/badge/licence-GPLv3-blue.svg)](LICENSE)
 
 Opal Companion is an optional Jellyfin server plugin for Opal on Apple TV, iPhone and iPad. Opal keeps a local copy of your library so browsing is instant. With the plugin installed, Opal can ask Jellyfin for just what changed since its last sync, and load its Home screen in a single request, instead of re-reading the whole library.
@@ -24,7 +24,7 @@ There's nothing to configure. The plugin doesn't transcode, run scheduled tasks 
 
 1. In Jellyfin, open **Dashboard → Plugins** and add a plugin repository:
    - **Name:** Opal
-   - **URL:** `https://raw.githubusercontent.com/applifted/opal-jellyfin-plugin/manifest/manifest.json`
+   - **URL:** `https://raw.githubusercontent.com/applifted/opal-companion/manifest/manifest.json`
 2. Find **Opal Companion** in the plugin catalog and install it.
 3. Restart Jellyfin.
 
@@ -32,13 +32,9 @@ Updates then appear in the catalog like any other plugin.
 
 ## Install manually
 
-1. Download the latest `opal-companion_*.zip` from [Releases](https://github.com/applifted/opal-jellyfin-plugin/releases).
+1. Download the latest `opal-companion_*.zip` from [Releases](https://github.com/applifted/opal-companion/releases).
 2. Unzip it into a new `Opal Companion` folder inside Jellyfin's `plugins` folder. On most Linux installs that's `/var/lib/jellyfin/plugins`.
 3. Restart Jellyfin.
-
-### Upgrading from Chroma Companion
-
-Early test builds were called Chroma Companion. Delete the old `Chroma` plugin folder before installing Opal Companion, then restart Jellyfin. The plugin ID is the same, so the two must never be installed together.
 
 ## Privacy and security
 
@@ -56,7 +52,7 @@ Open **Dashboard → Plugins**, select **Opal Companion**, choose **Uninstall**,
 
 - **The plugin shows as NotSupported.** It needs Jellyfin 12. Update Jellyfin, or uninstall the plugin; Opal works without it.
 - **Opal doesn't seem faster.** Make sure Jellyfin was restarted after installing. Opal picks up the plugin on its next library refresh. The first sync after any Jellyfin restart is a full one by design.
-- **Something else.** Check **Dashboard → Logs** for lines mentioning Opal, then [open an issue](https://github.com/applifted/opal-jellyfin-plugin/issues/new/choose).
+- **Something else.** Check **Dashboard → Logs** for lines mentioning Opal, then [open an issue](https://github.com/applifted/opal-companion/issues/new/choose).
 
 ## Building from source
 
