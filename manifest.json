@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/applifted/opal-companion/main/assets/thumb.png",
     "versions": [
       {
+        "version": "1.1.1.0",
+        "changelog": "Fixes missed real-time episode notifications when Jellyfin links an episode via its season or upgrades a missing episode from virtual to real, shortens arrival batching delay to 5 seconds, sets a standard User-Agent header for push relay requests, and improves server logging.",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/applifted/opal-companion/releases/download/v1.1.1/opal-companion_1.1.1.0.zip",
+        "checksum": "08595143874aee8c3758f4e9f55ed0af",
+        "timestamp": "2026-12-07T18:39:03Z"
+      },
+      {
         "version": "1.1.0.0",
         "changelog": "Adds optional instant push notifications for new episodes, movies and shows on iPhone and iPad, with automatic per-user access filtering and batched episode alerts.",
         "targetAbi": "12.0.0.0",
