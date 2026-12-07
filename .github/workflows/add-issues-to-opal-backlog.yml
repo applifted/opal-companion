@@ -1,4 +1,5 @@
-# Adds every new issue in this repository to the "Opal backlog" project.
+# Adds new issues opened by people with write access to this repository (the team)
+# to the "Opal backlog" project. Issues from anyone else are triaged by hand.
 # The project's own "Item closed" workflow moves closed issues to Done.
 #
 # Requires the repository secret OPAL_PROJECT_TOKEN: a fine-grained personal access
@@ -16,7 +17,21 @@ jobs:
   add-to-project:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/add-to-project@244f685bbc3b7adfa8466e08b698b5577571133e # v1.0.2
+      - id: author
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            let permission = 'none';
+            try {
+              ({ data: { permission } } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo, username: context.payload.issue.user.login,
+              }));
+            } catch (error) {
+              core.info(`Permission lookup failed: ${error.message}`);
+            }
+            core.setOutput('team', ['admin', 'maintain', 'write'].includes(permission));
+      - if: steps.author.outputs.team == 'true'
+        uses: actions/add-to-project@244f685bbc3b7adfa8466e08b698b5577571133e # v1.0.2
         with:
           project-url: https://github.com/orgs/Applifted/projects/8
           github-token: ${{ secrets.OPAL_PROJECT_TOKEN }}

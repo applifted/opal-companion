@@ -2,3 +2,4 @@
 **/obj/
 *.user
 .DS_Store
+dist/

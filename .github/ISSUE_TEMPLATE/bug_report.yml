@@ -1,0 +1,61 @@
+name: Bug report
+description: Something isn't working in the Opal Companion plugin
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is for the Jellyfin server plugin. For problems in the Opal app itself, use the app's feedback options.
+        Please report security issues privately, as described in SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: Shown in Dashboard → Plugins.
+      placeholder: 1.0.0.0
+    validations:
+      required: true
+  - type: input
+    id: jellyfin-version
+    attributes:
+      label: Jellyfin version
+      placeholder: "12.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is Jellyfin installed?
+      options:
+        - Docker
+        - Linux package
+        - Windows
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: opal-version
+    attributes:
+      label: Opal app version and device
+      placeholder: 1.0 (42) on Apple TV 4K
+  - type: textarea
+    id: logs
+    attributes:
+      label: Jellyfin log excerpt
+      description: From Dashboard → Logs. Include lines mentioning Opal, and remove anything private.
+      render: text
