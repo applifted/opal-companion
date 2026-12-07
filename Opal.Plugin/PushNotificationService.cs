@@ -83,6 +83,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     private TaskCompletionSource? workersDrainedTcs;
     private bool started;
     private bool disposed;
+    private bool shutdownCancelFinished;
     private bool resourcesDisposed;
 
     public PushNotificationService(
@@ -170,7 +171,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         catch (TimeoutException)
         {
         }
-        DisposeSharedResources();
+        TryDisposeSharedResourcesIfDrained();
     }
 
     public void Dispose()
@@ -183,18 +184,20 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         catch (AggregateException)
         {
         }
-        DisposeSharedResources();
+        TryDisposeSharedResourcesIfDrained();
     }
 
     private Task BeginShutdown()
     {
-        CancellationTokenSource? cts;
+        CancellationTokenSource? cts = null;
+        var firstToShutdown = false;
         Task waitTask;
         lock (gate)
         {
             if (!disposed)
             {
                 disposed = true;
+                firstToShutdown = true;
                 if (started)
                 {
                     library.ItemAdded -= OnItemAdded;
@@ -203,35 +206,52 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 pendingItemIds.Clear();
                 firstPendingUtc = null;
                 scheduledDeadlineUtc = null;
-            }
-            cts = debounceCts;
-            debounceCts = null;
-            if (cts is not null)
-            {
-                shutdownDebounceCts = cts;
+                cts = debounceCts;
+                debounceCts = null;
+                if (cts is not null)
+                {
+                    shutdownDebounceCts = cts;
+                }
             }
             waitTask = activeWorkerCount == 0
                 ? Task.CompletedTask
                 : (workersDrainedTcs?.Task ?? Task.CompletedTask);
         }
 
-        cts?.Cancel();
-        try
+        if (firstToShutdown)
         {
-            shutdownCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
+            try
+            {
+                cts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            try
+            {
+                shutdownCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            lock (gate)
+            {
+                shutdownCancelFinished = true;
+            }
+            TryDisposeSharedResourcesIfDrained();
         }
         return waitTask;
     }
 
-    private void DisposeSharedResources()
+    private void TryDisposeSharedResourcesIfDrained()
     {
         CancellationTokenSource? pendingDebounce;
         lock (gate)
         {
-            if (resourcesDisposed) return;
+            if (!disposed || !shutdownCancelFinished || resourcesDisposed || activeWorkerCount > 0)
+            {
+                return;
+            }
             resourcesDisposed = true;
             pendingDebounce = shutdownDebounceCts;
             shutdownDebounceCts = null;
@@ -501,25 +521,41 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             }
             finally
             {
-                lock (gate)
-                {
-                    activeWorkerCount--;
-                    if (activeWorkerCount == 0)
-                    {
-                        workersDrainedTcs?.TrySetResult();
-                    }
-                }
+                ReleaseActiveWorker();
             }
         }, CancellationToken.None);
     }
 
+    private void ReleaseActiveWorker()
+    {
+        lock (gate)
+        {
+            activeWorkerCount--;
+            if (activeWorkerCount == 0)
+            {
+                workersDrainedTcs?.TrySetResult();
+            }
+        }
+        TryDisposeSharedResourcesIfDrained();
+    }
+
     internal async Task FlushPendingAsync(CancellationToken cancellationToken = default)
     {
-        if (disposed) return;
+        lock (gate)
+        {
+            if (disposed) return;
+            activeWorkerCount++;
+            if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+            {
+                workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
 
-        await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lockEntered = false;
         try
         {
+            await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lockEntered = true;
             Guid[] candidateIds;
             List<PushSubscription> snapshot;
             lock (gate)
@@ -542,7 +578,50 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         }
         finally
         {
-            flushLock.Release();
+            if (lockEntered)
+            {
+                flushLock.Release();
+            }
+            ReleaseActiveWorker();
+        }
+    }
+
+    private bool TryGetEligibleUser(Guid userId, out User? user)
+    {
+        user = users.GetUserById(userId);
+        if (user is null)
+        {
+            return false;
+        }
+        var userDto = users.GetUserDto(user);
+        if (user.HasPermission(PermissionKind.IsDisabled)
+            || userDto?.Policy?.IsDisabled == true
+            || !user.IsParentalScheduleAllowed())
+        {
+            user = null;
+            return false;
+        }
+        return true;
+    }
+
+    private bool TryGetLiveChannelRep(
+        Guid userId,
+        string channelId,
+        Func<PushSubscription, bool> predicate,
+        out PushSubscription? rep)
+    {
+        lock (gate)
+        {
+            if (disposed)
+            {
+                rep = null;
+                return false;
+            }
+            rep = subscriptions.FirstOrDefault(s =>
+                s.UserId == userId
+                && string.Equals(s.ChannelId, channelId, StringComparison.Ordinal)
+                && predicate(s));
+            return rep is not null;
         }
     }
 
@@ -555,17 +634,8 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
         foreach (var userGroup in snapshot.GroupBy(s => s.UserId))
         {
-            if (cancellationToken.IsCancellationRequested) break;
-
-            var user = users.GetUserById(userGroup.Key);
-            if (user is null) continue;
-            var userDto = users.GetUserDto(user);
-            if (user.HasPermission(PermissionKind.IsDisabled)
-                || userDto?.Policy?.IsDisabled == true
-                || !user.IsParentalScheduleAllowed())
-            {
-                continue;
-            }
+            if (cancellationToken.IsCancellationRequested || disposed) break;
+            if (!TryGetEligibleUser(userGroup.Key, out var user) || user is null) continue;
 
             var visibleItems = GetVisibleItems(user, candidateIds);
             if (visibleItems.Count == 0) continue;
@@ -596,47 +666,64 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                 }
             }
 
-            var channels = userGroup.GroupBy(s => s.ChannelId, StringComparer.Ordinal).ToList();
-            if (channels.Count == 0) continue;
+            var channelIds = userGroup
+                .Select(s => s.ChannelId)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (channelIds.Count == 0) continue;
+
+            var userRevoked = false;
 
             foreach (var seriesGroup in episodesBySeries)
             {
-                var anyWantsEpisodes = channels.Any(ch => ch.Any(s => s.NewEpisodes));
-                if (!anyWantsEpisodes) continue;
+                if (userRevoked || cancellationToken.IsCancellationRequested || disposed) break;
 
-                var isWatchingSeries = IsWatchingOrFavouriteSeries(user, seriesGroup.Key);
-                var anyWantsAll = channels.Any(ch => ch.Any(s => s.NewEpisodes && s.EpisodesScope == "all"));
-                if (!isWatchingSeries && !anyWantsAll) continue;
-
-                var sortedEpisodes = seriesGroup.Value
-                    .OrderBy(e => e.ParentIndexNumber ?? 0)
-                    .ThenBy(e => e.IndexNumber ?? 0)
-                    .ToList();
-                var showName = ResolveSeriesName(seriesGroup.Key, sortedEpisodes[0]);
-                var episodePayloads = sortedEpisodes.Select(e => new
+                var episodeIds = seriesGroup.Value.Select(e => e.Id).ToArray();
+                foreach (var channelId in channelIds)
                 {
-                    itemId = e.Id.ToString("N"),
-                    name = e.Name,
-                    seasonNumber = e.ParentIndexNumber,
-                    episodeNumber = e.IndexNumber,
-                }).ToArray();
+                    if (cancellationToken.IsCancellationRequested || disposed) break;
+                    if (!TryGetEligibleUser(userGroup.Key, out var liveUser) || liveUser is null)
+                    {
+                        userRevoked = true;
+                        break;
+                    }
 
-                var payload = new
-                {
-                    kind = "episodes",
-                    seriesId = seriesGroup.Key.ToString("N"),
-                    title = showName,
-                    watchedSeries = isWatchingSeries,
-                    episodes = episodePayloads,
-                };
+                    var liveEpisodes = GetVisibleItems(liveUser, episodeIds)
+                        .OfType<Episode>()
+                        .Where(e => userData.GetUserData(liveUser, e)?.Played != true)
+                        .OrderBy(e => e.ParentIndexNumber ?? 0)
+                        .ThenBy(e => e.IndexNumber ?? 0)
+                        .ToList();
+                    if (liveEpisodes.Count == 0) break;
 
-                foreach (var ch in channels)
-                {
-                    if (!ch.Any(s => s.NewEpisodes && (s.EpisodesScope == "all" || isWatchingSeries)))
+                    var isWatchingSeries = IsWatchingOrFavouriteSeries(liveUser, seriesGroup.Key);
+                    if (!TryGetLiveChannelRep(
+                            userGroup.Key,
+                            channelId,
+                            s => s.NewEpisodes && (s.EpisodesScope == "all" || isWatchingSeries),
+                            out var rep) || rep is null)
                     {
                         continue;
                     }
-                    var rep = ch.First();
+
+                    var showName = ResolveSeriesName(seriesGroup.Key, liveEpisodes[0]);
+                    var episodePayloads = liveEpisodes.Select(e => new
+                    {
+                        itemId = e.Id.ToString("N"),
+                        name = e.Name,
+                        seasonNumber = e.ParentIndexNumber,
+                        episodeNumber = e.IndexNumber,
+                    }).ToArray();
+
+                    var payload = new
+                    {
+                        kind = "episodes",
+                        seriesId = seriesGroup.Key.ToString("N"),
+                        title = showName,
+                        watchedSeries = isWatchingSeries,
+                        episodes = episodePayloads,
+                    };
+
                     var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);
@@ -645,18 +732,35 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
             foreach (var movie in unplayedMovies)
             {
-                var payload = new
-                {
-                    kind = "movie",
-                    itemId = movie.Id.ToString("N"),
-                    title = movie.Name,
-                    year = movie.ProductionYear,
-                };
+                if (userRevoked || cancellationToken.IsCancellationRequested || disposed) break;
 
-                foreach (var ch in channels)
+                foreach (var channelId in channelIds)
                 {
-                    if (!ch.Any(s => s.NewMovies)) continue;
-                    var rep = ch.First();
+                    if (cancellationToken.IsCancellationRequested || disposed) break;
+                    if (!TryGetEligibleUser(userGroup.Key, out var liveUser) || liveUser is null)
+                    {
+                        userRevoked = true;
+                        break;
+                    }
+
+                    var stillVisibleAndUnplayed = GetVisibleItems(liveUser, [movie.Id])
+                        .OfType<Movie>()
+                        .Any(m => userData.GetUserData(liveUser, m)?.Played != true);
+                    if (!stillVisibleAndUnplayed) break;
+
+                    if (!TryGetLiveChannelRep(userGroup.Key, channelId, s => s.NewMovies, out var rep) || rep is null)
+                    {
+                        continue;
+                    }
+
+                    var payload = new
+                    {
+                        kind = "movie",
+                        itemId = movie.Id.ToString("N"),
+                        title = movie.Name,
+                        year = movie.ProductionYear,
+                    };
+
                     var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);
@@ -665,18 +769,35 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
             foreach (var series in visibleSeries)
             {
-                var payload = new
-                {
-                    kind = "series",
-                    itemId = series.Id.ToString("N"),
-                    title = series.Name,
-                    year = series.ProductionYear,
-                };
+                if (userRevoked || cancellationToken.IsCancellationRequested || disposed) break;
 
-                foreach (var ch in channels)
+                foreach (var channelId in channelIds)
                 {
-                    if (!ch.Any(s => s.NewShows)) continue;
-                    var rep = ch.First();
+                    if (cancellationToken.IsCancellationRequested || disposed) break;
+                    if (!TryGetEligibleUser(userGroup.Key, out var liveUser) || liveUser is null)
+                    {
+                        userRevoked = true;
+                        break;
+                    }
+
+                    var stillVisible = GetVisibleItems(liveUser, [series.Id])
+                        .OfType<Series>()
+                        .Any();
+                    if (!stillVisible) break;
+
+                    if (!TryGetLiveChannelRep(userGroup.Key, channelId, s => s.NewShows, out var rep) || rep is null)
+                    {
+                        continue;
+                    }
+
+                    var payload = new
+                    {
+                        kind = "series",
+                        itemId = series.Id.ToString("N"),
+                        title = series.Name,
+                        year = series.ProductionYear,
+                    };
+
                     var (_, _, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
                         .ConfigureAwait(false);
                     if (stale) staleChannels.Add(rep.ChannelId);

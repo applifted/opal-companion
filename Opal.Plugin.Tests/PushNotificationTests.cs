@@ -524,6 +524,159 @@ public sealed class PushNotificationTests : IDisposable
         Assert.Empty(handler.Requests);
     }
 
+    [Fact]
+    public async Task StopsRemainingBatchSendsWhenUnregisteredMidFlush()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "mid_unreg_ch",
+            WebhookSecret = "secret_mid_unreg_ch",
+            NewMovies = true,
+        }, out _));
+
+        var m1 = new Movie { Id = Guid.NewGuid(), Name = "First Film" };
+        var m2 = new Movie { Id = Guid.NewGuid(), Name = "Second Film" };
+        AddCatalogItem(m1, allowedLibrary);
+        AddCatalogItem(m2, allowedLibrary);
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.OnBeforeRequest = async attempt =>
+        {
+            if (attempt == 1)
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task.ConfigureAwait(false);
+            }
+        };
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = m1 });
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = m2 });
+
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(service.Unregister(userId, "iphone-1"));
+        releaseFirst.TrySetResult();
+
+        await Task.Delay(80);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task StopsRemainingBatchSendsWhenScheduleClosesMidFlush()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "mid_sched_ch",
+            WebhookSecret = "secret_mid_sched_ch",
+            NewMovies = true,
+        }, out _));
+
+        var m1 = new Movie { Id = Guid.NewGuid(), Name = "Allowed Before Curfew" };
+        var m2 = new Movie { Id = Guid.NewGuid(), Name = "Blocked After Curfew" };
+        AddCatalogItem(m1, allowedLibrary);
+        AddCatalogItem(m2, allowedLibrary);
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.OnBeforeRequest = async attempt =>
+        {
+            if (attempt == 1)
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task.ConfigureAwait(false);
+            }
+        };
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = m1 });
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = m2 });
+
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var nowHour = DateTime.UtcNow.Hour;
+        var blockedDay = DateTime.UtcNow.DayOfWeek switch
+        {
+            DayOfWeek.Sunday => DynamicDayOfWeek.Sunday,
+            DayOfWeek.Monday => DynamicDayOfWeek.Monday,
+            DayOfWeek.Tuesday => DynamicDayOfWeek.Tuesday,
+            DayOfWeek.Wednesday => DynamicDayOfWeek.Wednesday,
+            DayOfWeek.Thursday => DynamicDayOfWeek.Thursday,
+            DayOfWeek.Friday => DynamicDayOfWeek.Friday,
+            _ => DynamicDayOfWeek.Saturday,
+        };
+        var differentHour = (nowHour + 12) % 24;
+        testUser.AccessSchedules.Add(new AccessSchedule(blockedDay, differentHour, differentHour + 0.5, userId));
+
+        releaseFirst.TrySetResult();
+        await Task.Delay(80);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task CancelledStopAsyncDefersDisposalUntilActiveWorkerDrains()
+    {
+        var ownedClient = new HttpClient(handler);
+        using var service = new PushNotificationService(
+            paths.Object,
+            library.Object,
+            users.Object,
+            userData.Object,
+            host.Object,
+            NullLogger<PushNotificationService>.Instance,
+            "https://push.test",
+            TimeSpan.FromMilliseconds(10),
+            TimeSpan.FromMilliseconds(50),
+            ownedClient,
+            ownsHttpClient: true,
+            standaloneVisibilityCheck: (item, u) => u.Id == userId && userVisibleIds.Contains(item.Id));
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "drain_channel_1",
+            WebhookSecret = "secret_drain_channel_1",
+            NewMovies = true,
+        }, out _));
+
+        var m1 = new Movie { Id = Guid.NewGuid(), Name = "Late Shutdown Film" };
+        AddCatalogItem(m1, allowedLibrary);
+
+        var workerInHttp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHttp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.OnBeforeRequest = async _ =>
+        {
+            workerInHttp.TrySetResult();
+            await releaseHttp.Task.ConfigureAwait(false);
+        };
+
+        var flushTask = Task.Run(() =>
+        {
+            library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = m1 });
+        });
+        await flushTask;
+        await workerInHttp.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var expiredStop = new CancellationTokenSource();
+        expiredStop.Cancel();
+        await service.StopAsync(expiredStop.Token);
+
+        // Resources must still be alive until the active worker finishes HTTP and releases flushLock.
+        releaseHttp.TrySetResult();
+        await Task.Delay(60);
+
+        // Concurrent/subsequent Dispose remains idempotent and safe.
+        service.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => _ = ownedClient.Timeout = TimeSpan.FromSeconds(5));
+    }
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         for (var i = 0; i < 80 && !condition(); i++)
@@ -544,15 +697,22 @@ public sealed class PushNotificationTests : IDisposable
 
     private sealed class RecordingHandler : HttpMessageHandler
     {
+        private int requestAttempt;
         public HttpStatusCode StatusToReturn { get; set; } = HttpStatusCode.OK;
         public string ResponseJson { get; set; } = """{"ok":true,"sent":1,"failed":0,"pruned":0}""";
         public TimeSpan DelayPerRequest { get; set; } = TimeSpan.Zero;
+        public Func<int, Task>? OnBeforeRequest { get; set; }
         public List<(string Url, JsonDocument Body)> Requests { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
+            var attempt = Interlocked.Increment(ref requestAttempt);
+            if (OnBeforeRequest is not null)
+            {
+                await OnBeforeRequest(attempt).ConfigureAwait(false);
+            }
             if (DelayPerRequest > TimeSpan.Zero)
             {
                 await Task.Delay(DelayPerRequest, cancellationToken).ConfigureAwait(false);
