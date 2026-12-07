@@ -23,7 +23,7 @@ There's nothing to configure. The plugin doesn't transcode, run scheduled tasks 
 ## Install from the plugin repository
 
 1. In Jellyfin, open **Dashboard → Plugins** and add a plugin repository:
-   - **Name:** Opal
+   - **Name:** Opal Companion
    - **URL:** `https://raw.githubusercontent.com/applifted/opal-companion/manifest/manifest.json`
 2. Find **Opal Companion** in the plugin catalog and install it.
 3. Restart Jellyfin.
