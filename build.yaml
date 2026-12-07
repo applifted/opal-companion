@@ -14,7 +14,7 @@ description: >
   up to date with less work. Opal falls back to standard Jellyfin sync without it.
 category: "General"
 owner: "applifted"
-imageUrl: "https://raw.githubusercontent.com/applifted/opal-jellyfin-plugin/main/assets/thumb.png"
+imageUrl: "https://raw.githubusercontent.com/applifted/opal-companion/main/assets/thumb.png"
 artifacts:
   - "Opal.Plugin.dll"
 changelog: >
