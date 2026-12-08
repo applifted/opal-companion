@@ -4,7 +4,7 @@
 # a matching tag (version 1.2.0.0 → tag v1.2.0).
 name: "Opal Companion"
 guid: "9453bc65-ea62-4df9-b57d-fd1d5a8e9430"
-version: "1.1.1.0"
+version: "1.2.0.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Faster library syncing and instant notifications for the Opal app."
@@ -18,7 +18,10 @@ imageUrl: "https://raw.githubusercontent.com/applifted/opal-companion/main/asset
 artifacts:
   - "Opal.Plugin.dll"
 changelog: >
-  Fixes missed real-time episode notifications when Jellyfin links an episode via its
-  season or upgrades a missing episode from virtual to real, shortens arrival batching
-  delay to 5 seconds, sets a standard User-Agent header for push relay requests, and
-  improves server logging.
+  Returns Opal's full list fields (Studios, OriginalTitle and ProviderIds) from Home
+  and merges Latest Shows per TV or mixed-content library newest addition first, keeps
+  Changes lightweight with MetadataChangedIds so watch-state updates preserve cached
+  details, prevents TV show, season and non-video events from expiring change-feed
+  cursors or polluting RemovedIds, fixes duplicate-show ordering and empty-group
+  handling in Latest Shows, and aligns Continue Watching with Jellyfin's Resume
+  endpoint.
