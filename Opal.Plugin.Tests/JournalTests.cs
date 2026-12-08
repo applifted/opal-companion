@@ -1,7 +1,10 @@
 using Opal.Plugin;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using Moq;
 using Xunit;
 
@@ -71,8 +74,46 @@ public sealed class JournalTests : IDisposable
     {
         var cursor = journal.Read(user, "policy", null, 1).Cursor;
         library.Raise(l => l.ItemUpdated += null, library.Object,
-            new ItemChangeEventArgs { Item = new MediaBrowser.Controller.Entities.Folder { Id = Guid.NewGuid() } });
+            new ItemChangeEventArgs { Item = new Folder { Id = Guid.NewGuid() } });
         Assert.Throws<CursorExpiredException>(() => journal.Read(user, "policy", cursor, 1));
+
+        var collectionCursor = journal.Read(user, "policy", null, 1).Cursor;
+        library.Raise(l => l.ItemUpdated += null, library.Object,
+            new ItemChangeEventArgs { Item = new CollectionFolder { Id = Guid.NewGuid() } });
+        Assert.Throws<CursorExpiredException>(() => journal.Read(user, "policy", collectionCursor, 1));
+    }
+    [Fact] public void SeriesAndSeasonEventsRecordChangesWithoutExpiringCursor()
+    {
+        var cursor = journal.Read(user, "policy", null, 10).Cursor;
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        library.Raise(l => l.ItemUpdated += null, library.Object,
+            new ItemChangeEventArgs { Item = new Series { Id = seriesId } });
+        library.Raise(l => l.ItemAdded += null, library.Object,
+            new ItemChangeEventArgs { Item = new Season { Id = seasonId } });
+
+        var page = journal.Read(user, "policy", cursor, 10);
+        Assert.Equal(new[] { seriesId, seasonId }, page.Ids);
+        Assert.Equal(new[] { seriesId, seasonId }, page.MetadataIds);
+    }
+    [Fact] public void NonLibraryItemsAreIgnoredWithoutExpiringCursorOrPollutingBatches()
+    {
+        var cursor = journal.Read(user, "policy", null, 10).Cursor;
+        library.Raise(l => l.ItemAdded += null, library.Object,
+            new ItemChangeEventArgs { Item = new Person { Id = Guid.NewGuid() } });
+        library.Raise(l => l.ItemAdded += null, library.Object,
+            new ItemChangeEventArgs { Item = new Audio { Id = Guid.NewGuid() } });
+        library.Raise(l => l.ItemUpdated += null, library.Object,
+            new ItemChangeEventArgs { Item = new MusicAlbum { Id = Guid.NewGuid() } });
+        data.Raise(d => d.UserDataSaved += null,
+            new UserDataSaveEventArgs { UserId = user, Item = new Audio { Id = Guid.NewGuid() } });
+
+        var movieId = Guid.NewGuid();
+        Add(movieId);
+
+        var page = journal.Read(user, "policy", cursor, 10);
+        Assert.Equal(new[] { movieId }, page.Ids);
+        Assert.Equal(new[] { movieId }, page.MetadataIds);
     }
     [Fact] public void BatchUpperBoundExcludesNewEventsUntilNextPoll()
     {

@@ -25,9 +25,10 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal, PushNotificationService push) : ControllerBase
 {
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
-    // The fields Opal stores for a list item. Opal loads full details when a title is opened, so the feed stays light.
-    internal static DtoOptions ChangesOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+    // The fields Opal stores for a list item, so Home and Changes keep full details on demand.
+    private static DtoOptions ListOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
         ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
+    internal static DtoOptions ChangesOptions => ListOptions;
     // Never accept a user ID from the caller, including administrator/API-key callers.
     private User? CurrentUser => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty
         ? users.GetUserById(id) : null;
@@ -35,9 +36,7 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     [HttpGet("Capabilities")]
     public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true, Push = true });
 
-    // The fields Opal stores for a list item, so Home rows can replace its standard Home requests.
-    internal static DtoOptions HomeOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
-        ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
+    internal static DtoOptions HomeOptions => ListOptions;
 
     [HttpGet("Home")]
     public IActionResult Home([FromQuery] int limit = 24)
@@ -47,10 +46,8 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         limit = Math.Clamp(limit, 1, 50);
         var options = HomeOptions;
         var excluded = user.GetPreferenceValues<Guid>(PreferenceKind.LatestItemExcludes);
-        var ancestors = excluded.Length == 0 ? Array.Empty<Guid>() : library.GetUserRootFolder().GetChildren(user, true)
-            .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
         var resume = library.GetItemsResult(new InternalItemsQuery(user) { Recursive = true, IsResumable = true,
-            IncludeItemTypes = Kinds, MediaTypes = [MediaType.Video], AncestorIds = ancestors,
+            IncludeItemTypes = Kinds, MediaTypes = [MediaType.Video],
             Limit = limit, IsVirtualItem = false, DtoOptions = options,
             OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], EnableTotalRecordCount = false });
         var next = tv.GetNextUp(new NextUpQuery { User = user, Limit = limit, EnableTotalRecordCount = false,
@@ -63,24 +60,32 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         // Ask each TV library separately so Jellyfin groups shows before applying the limit,
         // and one busy library can't crowd out the others.
         var tvLibraries = views.GetUserViews(new UserViewQuery { User = user })
-            .Where(view => !excluded.Contains(view.Id) && view is IHasCollectionType { CollectionType: null or CollectionType.tvshows })
+            .Where(view => !excluded.Contains(view.Id)
+                && view is IHasCollectionType { CollectionType: null or CollectionType.tvshows or CollectionType.unknown })
             .Select(view => view.Id).ToArray();
         var showGroups = tvLibraries.Length == 0 ? Latest(showKinds, Guid.Empty) : tvLibraries.SelectMany(id => Latest(showKinds, id));
         return Ok(new { ContinueWatching = dto.GetBaseItemDtos(resume.Items, options, user),
             NextUp = dto.GetBaseItemDtos(next.Items, options, user),
-            LatestMovies = Dtos(Latest([BaseItemKind.Movie], Guid.Empty).Select(Representative)),
+            LatestMovies = Dtos(Latest([BaseItemKind.Movie], Guid.Empty).Select(Representative).OfType<BaseItem>()),
             LatestShows = Dtos(NewestFirst(showGroups, limit)) });
     }
 
     /// The item a Latest row shows: the group's show or season when it holds several additions, otherwise the addition itself.
-    internal static BaseItem Representative(Tuple<BaseItem, List<BaseItem>> group) =>
-        group.Item1 is not null && group.Item2.Count > 1 ? group.Item1 : group.Item2[0];
+    internal static BaseItem? Representative(Tuple<BaseItem, List<BaseItem>> group) =>
+        group.Item2.Count == 0 ? group.Item1
+        : group.Item1 is not null && group.Item2.Count > 1 ? group.Item1 : group.Item2[0];
 
     /// Merges Latest groups from several libraries, newest addition first. Ties keep their response order.
     internal static BaseItem[] NewestFirst(IEnumerable<Tuple<BaseItem, List<BaseItem>>> groups, int limit) => groups
-        .Select(group => (Item: Representative(group), Added: group.Item2.Max(item => item.DateCreated)))
-        .DistinctBy(entry => entry.Item.Id)
+        .Where(group => group.Item2.Count > 0 || group.Item1 is not null)
+        .Select(group =>
+        {
+            var item = Representative(group)!;
+            var added = group.Item2.Count > 0 ? group.Item2.Max(addition => addition.DateCreated) : item.DateCreated;
+            return (Item: item, Added: added);
+        })
         .OrderByDescending(entry => entry.Added)
+        .DistinctBy(entry => entry.Item.Id)
         .Take(limit)
         .Select(entry => entry.Item)
         .ToArray();
