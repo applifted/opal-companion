@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Library;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -34,13 +35,17 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     [HttpGet("Capabilities")]
     public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new { Version = 1, Home = true, Changes = true, Push = true });
 
+    // The fields Opal stores for a list item, so Home rows can replace its standard Home requests.
+    internal static DtoOptions HomeOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+        ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
+
     [HttpGet("Home")]
     public IActionResult Home([FromQuery] int limit = 24)
     {
         var user = CurrentUser;
         if (user is null) return Unauthorized();
         limit = Math.Clamp(limit, 1, 50);
-        var options = new DtoOptions { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated], EnableUserData = true };
+        var options = HomeOptions;
         var excluded = user.GetPreferenceValues<Guid>(PreferenceKind.LatestItemExcludes);
         var ancestors = excluded.Length == 0 ? Array.Empty<Guid>() : library.GetUserRootFolder().GetChildren(user, true)
             .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
@@ -50,14 +55,35 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
             OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], EnableTotalRecordCount = false });
         var next = tv.GetNextUp(new NextUpQuery { User = user, Limit = limit, EnableTotalRecordCount = false,
             EnableResumable = true }, options);
-        BaseItemDto[] Latest(BaseItemKind[] kinds) => views.GetLatestItems(new LatestItemsQuery {
-            User = user, IncludeItemTypes = kinds, Limit = limit, GroupItems = true,
-            IsPlayed = user.HidePlayedInLatest ? false : null }, options)
-            .Select(group => dto.GetBaseItemDto(group.Item1 is not null && group.Item2.Count > 1 ? group.Item1 : group.Item2[0], options, user)).ToArray();
+        List<Tuple<BaseItem, List<BaseItem>>> Latest(BaseItemKind[] kinds, Guid parent) => views.GetLatestItems(new LatestItemsQuery {
+            User = user, ParentId = parent, IncludeItemTypes = kinds, Limit = limit, GroupItems = true,
+            IsPlayed = user.HidePlayedInLatest ? false : null }, options);
+        BaseItemDto[] Dtos(IEnumerable<BaseItem> items) => items.Select(item => dto.GetBaseItemDto(item, options, user)).ToArray();
+        BaseItemKind[] showKinds = [BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
+        // Ask each TV library separately so Jellyfin groups shows before applying the limit,
+        // and one busy library can't crowd out the others.
+        var tvLibraries = views.GetUserViews(new UserViewQuery { User = user })
+            .Where(view => !excluded.Contains(view.Id) && view is IHasCollectionType { CollectionType: null or CollectionType.tvshows })
+            .Select(view => view.Id).ToArray();
+        var showGroups = tvLibraries.Length == 0 ? Latest(showKinds, Guid.Empty) : tvLibraries.SelectMany(id => Latest(showKinds, id));
         return Ok(new { ContinueWatching = dto.GetBaseItemDtos(resume.Items, options, user),
-            NextUp = dto.GetBaseItemDtos(next.Items, options, user), LatestMovies = Latest([BaseItemKind.Movie]),
-            LatestShows = Latest([BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode]) });
+            NextUp = dto.GetBaseItemDtos(next.Items, options, user),
+            LatestMovies = Dtos(Latest([BaseItemKind.Movie], Guid.Empty).Select(Representative)),
+            LatestShows = Dtos(NewestFirst(showGroups, limit)) });
     }
+
+    /// The item a Latest row shows: the group's show or season when it holds several additions, otherwise the addition itself.
+    internal static BaseItem Representative(Tuple<BaseItem, List<BaseItem>> group) =>
+        group.Item1 is not null && group.Item2.Count > 1 ? group.Item1 : group.Item2[0];
+
+    /// Merges Latest groups from several libraries, newest addition first. Ties keep their response order.
+    internal static BaseItem[] NewestFirst(IEnumerable<Tuple<BaseItem, List<BaseItem>>> groups, int limit) => groups
+        .Select(group => (Item: Representative(group), Added: group.Item2.Max(item => item.DateCreated)))
+        .DistinctBy(entry => entry.Item.Id)
+        .OrderByDescending(entry => entry.Added)
+        .Take(limit)
+        .Select(entry => entry.Item)
+        .ToArray();
 
     [HttpGet("Changes")]
     public IActionResult Changes([FromQuery] string? cursor = null, [FromQuery] int limit = 200)
