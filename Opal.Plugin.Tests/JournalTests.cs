@@ -29,7 +29,7 @@ public sealed class JournalTests : IDisposable
         Add(first); Add(first); Add(second);
         var page = journal.Read(user, "policy", cursor, 2);
         Assert.Equal(new[] { first }, page.Ids); Assert.True(page.HasMore);
-        Assert.Equal(page, journal.Read(user, "policy", cursor, 2) with { Ids = page.Ids });
+        Assert.Equal(page, journal.Read(user, "policy", cursor, 2) with { Ids = page.Ids, MetadataIds = page.MetadataIds });
         var last = journal.Read(user, "policy", page.Cursor, 2);
         Assert.Equal(new[] { second }, last.Ids); Assert.False(last.HasMore);
         Assert.Empty(journal.Read(user, "policy", last.Cursor, 2).Ids);
@@ -48,6 +48,17 @@ public sealed class JournalTests : IDisposable
             UserId = Guid.NewGuid(), Item = new Movie { Id = Guid.NewGuid() } });
         var page = journal.Read(user, "policy", cursor, 1);
         Assert.Empty(page.Ids); Assert.NotEqual(cursor, page.Cursor);
+    }
+    [Fact] public void BatchSeparatesMetadataChangesFromWatchStateChanges()
+    {
+        var cursor = journal.Read(user, "policy", null, 10).Cursor;
+        var edited = Guid.NewGuid(); var watched = Guid.NewGuid();
+        Add(edited);
+        data.Raise(d => d.UserDataSaved += null, new UserDataSaveEventArgs { UserId = user, Item = new Movie { Id = watched } });
+        data.Raise(d => d.UserDataSaved += null, new UserDataSaveEventArgs { UserId = user, Item = new Movie { Id = edited } });
+        var page = journal.Read(user, "policy", cursor, 10);
+        Assert.Equal(new[] { edited, watched }, page.Ids);
+        Assert.Equal(new[] { edited }, page.MetadataIds);
     }
     [Fact] public void RetentionExpiresOldCursorAndBoundsDisk()
     {

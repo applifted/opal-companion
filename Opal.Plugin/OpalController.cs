@@ -24,8 +24,9 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     ITVSeriesManager tv, IUserViewManager views, ChangeJournal journal, PushNotificationService push) : ControllerBase
 {
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
-    private static DtoOptions Options => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
-        ItemFields.People, ItemFields.MediaSources, ItemFields.MediaStreams, ItemFields.ProductionLocations, ItemFields.Studios], EnableUserData = true };
+    // The fields Opal stores for a list item. Opal loads full details when a title is opened, so the feed stays light.
+    internal static DtoOptions ChangesOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+        ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
     // Never accept a user ID from the caller, including administrator/API-key callers.
     private User? CurrentUser => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty
         ? users.GetUserById(id) : null;
@@ -69,11 +70,12 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         {
             var batch = journal.Read(user.Id, policy, cursor, limit);
             var items = batch.Ids.Length == 0 ? [] : library.GetUserRootFolder().GetItems(new InternalItemsQuery(user) {
-                Recursive = true, ItemIds = batch.Ids, IncludeItemTypes = Kinds, DtoOptions = Options,
+                Recursive = true, ItemIds = batch.Ids, IncludeItemTypes = Kinds, DtoOptions = ChangesOptions,
                 EnableTotalRecordCount = false }).Items;
             var visible = items.Select(i => i.Id).ToHashSet();
             return Ok(new { batch.Cursor, batch.HasMore, ResetRequired = cursor is null,
-                Items = dto.GetBaseItemDtos(items, Options, user),
+                Items = dto.GetBaseItemDtos(items, ChangesOptions, user),
+                MetadataChangedIds = batch.MetadataIds.Where(visible.Contains).Select(id => id.ToString("N")).ToArray(),
                 RemovedIds = batch.Ids.Where(id => !visible.Contains(id)).Select(id => id.ToString("N")).ToArray() });
         }
         catch (CursorExpiredException) { return StatusCode(410); }
