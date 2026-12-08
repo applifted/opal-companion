@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Hosting;
@@ -49,14 +50,27 @@ public sealed class ChangeJournal : IHostedService, IDisposable
         return Task.CompletedTask;
     }
 
+    private static bool IsLibraryItem(BaseItem item) => item is Movie or Series or Season or Episode;
+
+    // Library/directory folders can alter access to an entire subtree; TV shows, seasons,
+    // playlists, collections and music/photo folders must not expire every client's cursor.
+    private static bool ExpiresEpoch(BaseItem item) =>
+        item is CollectionFolder or AggregateFolder or UserRootFolder or UserView
+        || item.GetType() == typeof(Folder);
+
     private void Changed(object? sender, ItemChangeEventArgs args)
     {
-        // Folder metadata can alter access to an entire subtree; do not enumerate that subtree.
-        if (args.Item.IsFolder) { lock (gate) { epoch = Guid.NewGuid().ToString("N"); } }
-        Append(args.Item.Id, null);
+        if (args.Item is null) return;
+        if (ExpiresEpoch(args.Item))
+        {
+            lock (gate) { epoch = Guid.NewGuid().ToString("N"); }
+            return;
+        }
+        if (IsLibraryItem(args.Item)) Append(args.Item.Id, null);
     }
     private void UserChanged(object? sender, UserDataSaveEventArgs args)
     {
+        if (args.Item is null || !IsLibraryItem(args.Item)) return;
         Append(args.Item.Id, args.UserId);
         if (args.Item is Episode episode)
         {

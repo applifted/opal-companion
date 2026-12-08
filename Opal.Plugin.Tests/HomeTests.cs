@@ -1,6 +1,8 @@
 using Opal.Plugin;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
@@ -69,6 +71,21 @@ public sealed class HomeTests
         Assert.Equal(new BaseItem[] { a, b }, OpalController.NewestFirst(groups, limit: 2));
     }
 
+    [Fact] public void MergedLatestShowsKeepTheNewestDateForDuplicateShowsAndSkipEmptyGroups()
+    {
+        var duplicate = new Series { Id = Guid.NewGuid() };
+        var middle = new Series { Id = Guid.NewGuid() };
+        var groups = new[]
+        {
+            Group(duplicate, Episode(1), Episode(2)),
+            Group(middle, Episode(3), Episode(4)),
+            Group(duplicate, Episode(5), Episode(6)),
+            Group(null),
+        };
+
+        Assert.Equal(new BaseItem[] { duplicate, middle }, OpalController.NewestFirst(groups, limit: 10));
+    }
+
     private static Episode Episode(int day) =>
         new() { Id = Guid.NewGuid(), DateCreated = new DateTime(2026, 1, day, 0, 0, 0, DateTimeKind.Utc) };
 
@@ -87,15 +104,22 @@ public sealed class HomeEndpointTests : IDisposable
         var user = new User("viewer", "auth", "reset");
         var tv = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         var mixed = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = null };
+        var unknown = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.unknown };
+        var excludedTv = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         var movies = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.movies };
+        user.SetPreference(PreferenceKind.LatestItemExcludes, [excludedTv.Id]);
         var users = new Mock<IUserManager>();
         users.Setup(u => u.GetUserById(user.Id)).Returns(user);
         var library = new Mock<ILibraryManager>();
-        library.Setup(l => l.GetItemsResult(It.IsAny<InternalItemsQuery>())).Returns(new QueryResult<BaseItem>());
+        InternalItemsQuery? resumeQuery = null;
+        library.Setup(l => l.GetItemsResult(It.IsAny<InternalItemsQuery>()))
+            .Callback<InternalItemsQuery>(query => resumeQuery = query)
+            .Returns(new QueryResult<BaseItem>());
         var series = new Mock<ITVSeriesManager>();
         series.Setup(s => s.GetNextUp(It.IsAny<NextUpQuery>(), It.IsAny<DtoOptions>())).Returns(new QueryResult<BaseItem>());
         var views = new Mock<IUserViewManager>();
-        views.Setup(v => v.GetUserViews(It.Is<UserViewQuery>(q => q.User == user))).Returns([tv, mixed, movies]);
+        views.Setup(v => v.GetUserViews(It.Is<UserViewQuery>(q => q.User == user)))
+            .Returns([tv, mixed, unknown, excludedTv, movies]);
         var requests = new List<LatestItemsQuery>();
         views.Setup(v => v.GetLatestItems(It.IsAny<LatestItemsQuery>(), It.IsAny<DtoOptions>()))
             .Callback<LatestItemsQuery, DtoOptions>((query, _) => requests.Add(query))
@@ -104,11 +128,13 @@ public sealed class HomeEndpointTests : IDisposable
         var result = Controller(user, users.Object, library.Object, series.Object, views.Object).Home(limit: 12);
 
         Assert.IsType<OkObjectResult>(result);
-        Assert.Equal(3, requests.Count);
+        Assert.NotNull(resumeQuery);
+        Assert.Empty(resumeQuery.AncestorIds);
+        Assert.Equal(4, requests.Count);
         Assert.All(requests, query => Assert.Equal(12, query.Limit));
         var movieRequest = Assert.Single(requests, q => q.IncludeItemTypes.SequenceEqual([BaseItemKind.Movie]));
         Assert.Equal(Guid.Empty, movieRequest.ParentId);
-        Assert.Equal(new[] { tv.Id, mixed.Id },
+        Assert.Equal(new[] { tv.Id, mixed.Id, unknown.Id },
             requests.Where(q => q.IncludeItemTypes.Contains(BaseItemKind.Series)).Select(q => q.ParentId));
     }
 
