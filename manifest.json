@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/applifted/opal-companion/main/assets/thumb.png",
     "versions": [
       {
+        "version": "1.2.1.0",
+        "changelog": "Improves instant push notification reliability and metadata: waits briefly for Jellyfin metadata and artwork to populate before sending, seeds pre-existing virtual items on startup, defers temporarily unrated items until metadata arrives, retries transient relay errors with backoff, resolves nested library folder chains directly, and includes episode/movie overviews and movie runtimes.",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/applifted/opal-companion/releases/download/v1.2.1/opal-companion_1.2.1.0.zip",
+        "checksum": "e6cda4ec17967bcfc8d9e40838b70f3e",
+        "timestamp": "2026-12-09T09:45:26Z"
+      },
+      {
         "version": "1.2.0.0",
         "changelog": "Returns Opal's full list fields (Studios, OriginalTitle and ProviderIds) from Home and merges Latest Shows per TV or mixed-content library newest addition first, keeps Changes lightweight with MetadataChangedIds so watch-state updates preserve cached details, prevents TV show, season and non-video events from expiring change-feed cursors or polluting RemovedIds, fixes duplicate-show ordering and empty-group handling in Latest Shows, and aligns Continue Watching with Jellyfin's Resume endpoint.",
         "targetAbi": "12.0.0.0",
