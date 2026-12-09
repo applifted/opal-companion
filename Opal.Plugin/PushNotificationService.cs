@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -54,9 +55,17 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     public const string DefaultRelayBaseUrl = "https://opal-push-relay.sajadxabedi.workers.dev";
     private const int MaxDevicesPerUser = 20;
     private const int MaxTrackedItemIds = 5000;
+    private const int MaxTransientRetries = 2;
+    private const int MaxOverviewLength = 200;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly BaseItemKind[] PushKinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Episode];
+    private static readonly BaseItemKind[] VirtualSeedKinds = [BaseItemKind.Episode, BaseItemKind.Movie];
+
+    private readonly record struct PendingItemState(
+        DateTimeOffset FirstSeenUtc,
+        int RetryCount = 0,
+        DateTimeOffset? NextEligibleUtc = null);
 
     private readonly object gate = new();
     private readonly ILibraryManager library;
@@ -68,12 +77,14 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     private readonly string relayBaseUrl;
     private readonly TimeSpan debounceDelay;
     private readonly TimeSpan maxFlushDelay;
+    private readonly TimeSpan metadataWaitTimeout;
+    private readonly TimeSpan retryBaseDelay;
     private readonly HttpClient httpClient;
     private readonly bool ownsHttpClient;
     private readonly Func<BaseItem, User, bool> standaloneVisibilityCheck;
 
     private readonly List<PushSubscription> subscriptions = [];
-    private readonly HashSet<Guid> pendingItemIds = [];
+    private readonly Dictionary<Guid, PendingItemState> pendingItems = [];
     private readonly BoundedSet<Guid> knownVirtualItemIds = new(MaxTrackedItemIds);
     private readonly BoundedSet<Guid> pendingUnlinkedEpisodeIds = new(MaxTrackedItemIds);
     private readonly BoundedSet<(Guid UserId, Guid ItemId)> notifiedUserItems = new(MaxTrackedItemIds);
@@ -81,8 +92,9 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     private readonly CancellationTokenSource shutdownCts = new();
     private CancellationTokenSource? debounceCts;
     private CancellationTokenSource? shutdownDebounceCts;
-    private DateTimeOffset? firstPendingUtc;
+    private DateTimeOffset? firstImmediateUtc;
     private DateTimeOffset? scheduledDeadlineUtc;
+    private Task virtualSeedTask = Task.CompletedTask;
     private int activeWorkerCount;
     private TaskCompletionSource? workersDrainedTcs;
     private bool started;
@@ -105,11 +117,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             host,
             logger,
             DefaultRelayBaseUrl,
-            TimeSpan.FromSeconds(5),
-            TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(45),
             CreateDefaultHttpClient(),
             ownsHttpClient: true,
-            standaloneVisibilityCheck: null)
+            standaloneVisibilityCheck: null,
+            metadataWaitTimeout: TimeSpan.FromSeconds(60),
+            retryBaseDelay: TimeSpan.FromSeconds(15))
     {
     }
 
@@ -125,7 +139,9 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         TimeSpan? maxFlushDelay,
         HttpClient httpClient,
         bool ownsHttpClient = false,
-        Func<BaseItem, User, bool>? standaloneVisibilityCheck = null)
+        Func<BaseItem, User, bool>? standaloneVisibilityCheck = null,
+        TimeSpan? metadataWaitTimeout = null,
+        TimeSpan? retryBaseDelay = null)
     {
         this.library = library;
         this.users = users;
@@ -139,6 +155,16 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             ? TimeSpan.FromTicks(this.debounceDelay.Ticks * 4)
             : TimeSpan.FromSeconds(120);
         this.maxFlushDelay = maxFlushDelay is { } cap && cap >= this.debounceDelay ? cap : defaultMax;
+        var defaultMetadataWait = this.debounceDelay < TimeSpan.FromSeconds(1)
+            ? TimeSpan.Zero
+            : TimeSpan.FromSeconds(60);
+        var resolvedWait = metadataWaitTimeout ?? defaultMetadataWait;
+        this.metadataWaitTimeout = resolvedWait < TimeSpan.Zero ? TimeSpan.Zero : resolvedWait;
+        var defaultRetryBase = this.debounceDelay < TimeSpan.FromSeconds(1)
+            ? TimeSpan.FromMilliseconds(25)
+            : TimeSpan.FromSeconds(15);
+        var resolvedRetryBase = retryBaseDelay ?? defaultRetryBase;
+        this.retryBaseDelay = resolvedRetryBase < TimeSpan.Zero ? TimeSpan.Zero : resolvedRetryBase;
         this.httpClient = httpClient;
         this.ownsHttpClient = ownsHttpClient;
         this.standaloneVisibilityCheck = standaloneVisibilityCheck ?? (static (item, user) => item.IsVisibleStandalone(user));
@@ -151,20 +177,67 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         {
             Timeout = TimeSpan.FromSeconds(15),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("OpalCompanion/1.1.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("OpalCompanion/1.2.1");
         return client;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        CancellationToken shutdownToken;
         lock (gate)
         {
             if (disposed || started) return Task.CompletedTask;
             started = true;
             library.ItemAdded += OnItemAdded;
             library.ItemUpdated += OnItemUpdated;
+            shutdownToken = shutdownCts.Token;
+            activeWorkerCount++;
+            if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+            {
+                workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
+        virtualSeedTask = Task.Run(() => SeedVirtualItems(shutdownToken), CancellationToken.None);
         return Task.CompletedTask;
+    }
+
+    internal Task WaitForVirtualSeedAsync() => virtualSeedTask;
+
+    private void SeedVirtualItems(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested || disposed) return;
+            var result = library.GetItemsResult(new InternalItemsQuery
+            {
+                Recursive = true,
+                IncludeItemTypes = VirtualSeedKinds,
+                IsVirtualItem = true,
+                Limit = MaxTrackedItemIds,
+                EnableTotalRecordCount = false,
+            });
+            var items = result?.Items;
+            if (items is null || items.Count == 0) return;
+            lock (gate)
+            {
+                if (disposed || cancellationToken.IsCancellationRequested) return;
+                foreach (var item in items)
+                {
+                    if (item.IsVirtualItem)
+                    {
+                        knownVirtualItemIds.Add(item.Id);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not seed pre-existing virtual items for Opal push tracking");
+        }
+        finally
+        {
+            ReleaseActiveWorker();
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
@@ -213,11 +286,11 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                     library.ItemUpdated -= OnItemUpdated;
                     started = false;
                 }
-                pendingItemIds.Clear();
+                pendingItems.Clear();
                 knownVirtualItemIds.Clear();
                 pendingUnlinkedEpisodeIds.Clear();
                 notifiedUserItems.Clear();
-                firstPendingUtc = null;
+                firstImmediateUtc = null;
                 scheduledDeadlineUtc = null;
                 cts = debounceCts;
                 debounceCts = null;
@@ -526,12 +599,16 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
         bool wasVirtual;
         bool isPendingUnlinked;
+        bool isPendingMetadata;
         lock (gate)
         {
             if (disposed) return;
             wasVirtual = knownVirtualItemIds.Remove(item.Id);
             isPendingUnlinked = !wasVirtual && item is Episode && pendingUnlinkedEpisodeIds.Contains(item.Id);
-            if (!wasVirtual && !isPendingUnlinked) return;
+            isPendingMetadata = !wasVirtual && !isPendingUnlinked
+                && pendingItems.TryGetValue(item.Id, out var pendingState)
+                && pendingState.RetryCount == 0;
+            if (!wasVirtual && !isPendingUnlinked && !isPendingMetadata) return;
         }
 
         if (isPendingUnlinked && item is Episode ep)
@@ -547,46 +624,107 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             }
         }
 
-        EnqueueItem(item);
+        EnqueueItem(item, preserveFirstSeen: isPendingMetadata);
     }
 
-    private void EnqueueItem(BaseItem item)
+    private void EnqueueItem(BaseItem item, bool preserveFirstSeen = false)
     {
-        CancellationToken delayToken;
-        CancellationToken shutdownToken;
-        TimeSpan effectiveDelay;
         lock (gate)
         {
             if (disposed || subscriptions.Count == 0) return;
 
             var nowUtc = DateTimeOffset.UtcNow;
-            if (pendingItemIds.Add(item.Id) && firstPendingUtc is null)
+            if (pendingItems.TryGetValue(item.Id, out var existing))
             {
-                firstPendingUtc = nowUtc;
+                if (existing.RetryCount > 0 && existing.NextEligibleUtc is { } retryAt && retryAt > nowUtc)
+                {
+                    return;
+                }
+                pendingItems[item.Id] = existing with
+                {
+                    FirstSeenUtc = preserveFirstSeen ? existing.FirstSeenUtc : nowUtc,
+                    NextEligibleUtc = null,
+                };
+            }
+            else
+            {
+                pendingItems[item.Id] = new PendingItemState(nowUtc);
             }
 
-            // Do not keep postponing once an earlier timer has reached its maximum flush deadline.
-            if (scheduledDeadlineUtc is { } activeDeadline && activeDeadline <= nowUtc)
+            ScheduleDebounceLocked(nowUtc, allowPostpone: true);
+        }
+    }
+
+    private void ScheduleDebounceLocked(DateTimeOffset nowUtc, bool allowPostpone)
+    {
+        if (disposed || subscriptions.Count == 0 || pendingItems.Count == 0)
+        {
+            firstImmediateUtc = null;
+            scheduledDeadlineUtc = null;
+            return;
+        }
+
+        var hasImmediate = false;
+        DateTimeOffset? earliestFuture = null;
+        foreach (var state in pendingItems.Values)
+        {
+            if (state.NextEligibleUtc is null || state.NextEligibleUtc <= nowUtc)
+            {
+                hasImmediate = true;
+                break;
+            }
+            if (earliestFuture is null || state.NextEligibleUtc.Value < earliestFuture.Value)
+            {
+                earliestFuture = state.NextEligibleUtc.Value;
+            }
+        }
+
+        DateTimeOffset desiredFireAt;
+        if (hasImmediate)
+        {
+            if (debounceCts is not null && scheduledDeadlineUtc is { } activeDeadline)
+            {
+                if (activeDeadline <= nowUtc || !allowPostpone)
+                {
+                    return;
+                }
+            }
+            firstImmediateUtc ??= nowUtc;
+            var maxDeadline = firstImmediateUtc.Value + maxFlushDelay;
+            desiredFireAt = nowUtc + debounceDelay <= maxDeadline ? nowUtc + debounceDelay : maxDeadline;
+            if (debounceCts is not null && scheduledDeadlineUtc is { } existingDeadline && existingDeadline == desiredFireAt)
             {
                 return;
             }
-
-            var maxDeadline = (firstPendingUtc ?? nowUtc) + maxFlushDelay;
-            var desiredFireAt = nowUtc + debounceDelay <= maxDeadline ? nowUtc + debounceDelay : maxDeadline;
-            effectiveDelay = desiredFireAt > nowUtc ? desiredFireAt - nowUtc : TimeSpan.Zero;
-            scheduledDeadlineUtc = desiredFireAt;
-
-            debounceCts?.Cancel();
-            debounceCts?.Dispose();
-            debounceCts = new CancellationTokenSource();
-            delayToken = debounceCts.Token;
-            shutdownToken = shutdownCts.Token;
-
-            activeWorkerCount++;
-            if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+        }
+        else if (earliestFuture is { } nextFuture)
+        {
+            firstImmediateUtc = null;
+            desiredFireAt = nextFuture;
+            if (debounceCts is not null && scheduledDeadlineUtc is { } existingDeadline && existingDeadline <= desiredFireAt)
             {
-                workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                return;
             }
+        }
+        else
+        {
+            return;
+        }
+
+        var effectiveDelay = desiredFireAt > nowUtc ? desiredFireAt - nowUtc : TimeSpan.Zero;
+        scheduledDeadlineUtc = desiredFireAt;
+
+        debounceCts?.Cancel();
+        debounceCts?.Dispose();
+        var currentCts = new CancellationTokenSource();
+        debounceCts = currentCts;
+        var delayToken = currentCts.Token;
+        var shutdownToken = shutdownCts.Token;
+
+        activeWorkerCount++;
+        if (workersDrainedTcs is null || workersDrainedTcs.Task.IsCompleted)
+        {
+            workersDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         _ = Task.Run(async () =>
@@ -598,6 +736,14 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                     await Task.Delay(effectiveDelay, delayToken).ConfigureAwait(false);
                 }
                 if (delayToken.IsCancellationRequested || shutdownToken.IsCancellationRequested) return;
+                lock (gate)
+                {
+                    if (ReferenceEquals(debounceCts, currentCts))
+                    {
+                        debounceCts = null;
+                        scheduledDeadlineUtc = null;
+                    }
+                }
                 await FlushPendingAsync(shutdownToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -644,25 +790,55 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         {
             await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             lockEntered = true;
-            Guid[] candidateIds;
+            Dictionary<Guid, PendingItemState> dueStates;
             List<PushSubscription> snapshot;
             lock (gate)
             {
-                if (disposed || pendingItemIds.Count == 0 || subscriptions.Count == 0)
+                if (disposed || pendingItems.Count == 0 || subscriptions.Count == 0)
                 {
-                    pendingItemIds.Clear();
-                    firstPendingUtc = null;
-                    scheduledDeadlineUtc = null;
+                    if (disposed || subscriptions.Count == 0)
+                    {
+                        pendingItems.Clear();
+                        firstImmediateUtc = null;
+                        scheduledDeadlineUtc = null;
+                    }
                     return;
                 }
-                candidateIds = [.. pendingItemIds];
-                pendingItemIds.Clear();
-                firstPendingUtc = null;
-                scheduledDeadlineUtc = null;
+
+                var nowUtc = DateTimeOffset.UtcNow;
+                dueStates = [];
+                foreach (var kvp in pendingItems)
+                {
+                    if (kvp.Value.NextEligibleUtc is null || kvp.Value.NextEligibleUtc <= nowUtc)
+                    {
+                        dueStates[kvp.Key] = kvp.Value;
+                    }
+                }
+
+                if (dueStates.Count == 0)
+                {
+                    firstImmediateUtc = null;
+                    ScheduleDebounceLocked(nowUtc, allowPostpone: false);
+                    return;
+                }
+
+                foreach (var id in dueStates.Keys)
+                {
+                    pendingItems.Remove(id);
+                }
+                firstImmediateUtc = null;
                 snapshot = [.. subscriptions];
             }
 
-            await FlushBatchAsync(candidateIds, snapshot, cancellationToken).ConfigureAwait(false);
+            await FlushBatchAsync(dueStates, snapshot, cancellationToken).ConfigureAwait(false);
+
+            lock (gate)
+            {
+                if (!disposed && subscriptions.Count > 0 && pendingItems.Count > 0)
+                {
+                    ScheduleDebounceLocked(DateTimeOffset.UtcNow, allowPostpone: false);
+                }
+            }
         }
         finally
         {
@@ -714,22 +890,58 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
     }
 
     private async Task FlushBatchAsync(
-        Guid[] candidateIds,
+        Dictionary<Guid, PendingItemState> dueStates,
         List<PushSubscription> snapshot,
         CancellationToken cancellationToken)
     {
         var staleChannels = new HashSet<string>(StringComparer.Ordinal);
+        var deferredItems = new Dictionary<Guid, PendingItemState>();
+        var retryItems = new Dictionary<Guid, PendingItemState>();
         var totalSent = 0;
         var totalFailed = 0;
+        var nowUtc = DateTimeOffset.UtcNow;
 
+        var readyCandidateList = new List<Guid>(dueStates.Count);
+        var rawItemsById = new Dictionary<Guid, BaseItem>(dueStates.Count);
         var newlyUnlinked = new List<Guid>();
-        foreach (var candidateId in candidateIds)
+
+        foreach (var (candidateId, state) in dueStates)
         {
-            if (library.GetItemById(candidateId) is Episode rawEp && !rawEp.IsVirtualItem && ResolveSeriesId(rawEp) == Guid.Empty)
+            var rawItem = library.GetItemById(candidateId);
+            if (rawItem is null || rawItem.IsVirtualItem)
+            {
+                continue;
+            }
+
+            var canDefer = state.RetryCount == 0
+                && metadataWaitTimeout > TimeSpan.Zero
+                && nowUtc - state.FirstSeenUtc < metadataWaitTimeout;
+
+            if (canDefer && NeedsMetadataWait(rawItem))
+            {
+                deferredItems[candidateId] = state with { NextEligibleUtc = state.FirstSeenUtc + metadataWaitTimeout };
+                logger.LogDebug(
+                    "Deferring Opal push for {ItemKind} {ItemId} while waiting for metadata",
+                    rawItem.GetType().Name,
+                    candidateId);
+                continue;
+            }
+
+            if (rawItem is Episode rawEp && ResolveSeriesId(rawEp) == Guid.Empty)
             {
                 newlyUnlinked.Add(rawEp.Id);
+                if (canDefer)
+                {
+                    deferredItems[candidateId] = state with { NextEligibleUtc = state.FirstSeenUtc + metadataWaitTimeout };
+                    logger.LogDebug("Deferring Opal push for unlinked episode {ItemId}", candidateId);
+                    continue;
+                }
             }
+
+            readyCandidateList.Add(candidateId);
+            rawItemsById[candidateId] = rawItem;
         }
+
         if (newlyUnlinked.Count > 0)
         {
             lock (gate)
@@ -744,12 +956,64 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             }
         }
 
+        if (readyCandidateList.Count == 0)
+        {
+            RequeueDeferredAndRetries(deferredItems, retryItems);
+            return;
+        }
+
+        var readyCandidateIds = readyCandidateList.ToArray();
+
         foreach (var userGroup in snapshot.GroupBy(s => s.UserId))
         {
             if (cancellationToken.IsCancellationRequested || disposed) break;
             if (!TryGetEligibleUser(userGroup.Key, out var user) || user is null) continue;
 
-            var visibleItems = GetVisibleItems(user, candidateIds);
+            var wantsMovies = userGroup.Any(s => s.NewMovies);
+            var wantsShows = userGroup.Any(s => s.NewShows);
+            var wantsEpisodes = userGroup.Any(s => s.NewEpisodes);
+
+            var visibleItems = GetVisibleItems(user, readyCandidateIds);
+            var visibleSet = new HashSet<Guid>(visibleItems.Count);
+            foreach (var visible in visibleItems)
+            {
+                visibleSet.Add(visible.Id);
+            }
+
+            if (metadataWaitTimeout > TimeSpan.Zero)
+            {
+                foreach (var candidateId in readyCandidateIds)
+                {
+                    if (visibleSet.Contains(candidateId)) continue;
+                    if (!dueStates.TryGetValue(candidateId, out var state)) continue;
+                    if (state.RetryCount > 0 || nowUtc - state.FirstSeenUtc >= metadataWaitTimeout) continue;
+
+                    bool alreadyNotified;
+                    lock (gate)
+                    {
+                        alreadyNotified = notifiedUserItems.Contains((userGroup.Key, candidateId));
+                    }
+                    if (alreadyNotified) continue;
+
+                    if (!rawItemsById.TryGetValue(candidateId, out var rawItem)) continue;
+                    var wantsItem = rawItem switch
+                    {
+                        Movie movie => wantsMovies && userData.GetUserData(user, movie)?.Played != true,
+                        Series => wantsShows,
+                        Episode episode => wantsEpisodes && userData.GetUserData(user, episode)?.Played != true,
+                        _ => false,
+                    };
+                    if (!wantsItem) continue;
+
+                    deferredItems[candidateId] = state with { NextEligibleUtc = state.FirstSeenUtc + metadataWaitTimeout };
+                    logger.LogDebug(
+                        "Deferring Opal push for {ItemKind} {ItemId} while waiting for visibility for user {UserId}",
+                        rawItem.GetType().Name,
+                        candidateId,
+                        userGroup.Key);
+                }
+            }
+
             if (visibleItems.Count == 0) continue;
 
             var unplayedMovies = new List<Movie>();
@@ -848,6 +1112,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         name = e.Name,
                         seasonNumber = e.ParentIndexNumber,
                         episodeNumber = e.IndexNumber,
+                        overview = TruncateOverview(e.Overview),
                     }).ToArray();
 
                     var payload = new
@@ -875,6 +1140,13 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                                     pendingUnlinkedEpisodeIds.Remove(ep.Id);
                                 }
                             }
+                        }
+                    }
+                    else if (rFailed > 0 && !stale)
+                    {
+                        foreach (var ep in liveEpisodes)
+                        {
+                            ScheduleTransientRetry(ep.Id, dueStates, retryItems);
                         }
                     }
                     if (stale) staleChannels.Add(rep.ChannelId);
@@ -910,6 +1182,8 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         itemId = movie.Id.ToString("N"),
                         title = movie.Name,
                         year = movie.ProductionYear,
+                        overview = TruncateOverview(movie.Overview),
+                        runtimeMinutes = ToRuntimeMinutes(movie.RunTimeTicks),
                     };
 
                     var (rSent, rFailed, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
@@ -925,6 +1199,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                                 notifiedUserItems.Add((userGroup.Key, movie.Id));
                             }
                         }
+                    }
+                    else if (rFailed > 0 && !stale)
+                    {
+                        ScheduleTransientRetry(movie.Id, dueStates, retryItems);
                     }
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
@@ -959,6 +1237,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                         itemId = series.Id.ToString("N"),
                         title = series.Name,
                         year = series.ProductionYear,
+                        overview = TruncateOverview(series.Overview),
                     };
 
                     var (rSent, rFailed, stale) = await PostToRelayAsync(rep.ChannelId, rep.WebhookSecret, payload, cancellationToken)
@@ -975,6 +1254,10 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
                             }
                         }
                     }
+                    else if (rFailed > 0 && !stale)
+                    {
+                        ScheduleTransientRetry(series.Id, dueStates, retryItems);
+                    }
                     if (stale) staleChannels.Add(rep.ChannelId);
                 }
             }
@@ -984,12 +1267,52 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         {
             logger.LogInformation(
                 "Flushed Opal push batch: {CandidateCount} candidate(s), {Sent} sent, {Failed} failed",
-                candidateIds.Length,
+                readyCandidateIds.Length,
                 totalSent,
                 totalFailed);
         }
 
         PruneStaleChannels(staleChannels);
+        RequeueDeferredAndRetries(deferredItems, retryItems);
+    }
+
+    private void ScheduleTransientRetry(
+        Guid itemId,
+        Dictionary<Guid, PendingItemState> dueStates,
+        Dictionary<Guid, PendingItemState> retryItems)
+    {
+        if (retryBaseDelay <= TimeSpan.Zero || retryItems.ContainsKey(itemId)) return;
+        if (!dueStates.TryGetValue(itemId, out var current)) return;
+        if (current.RetryCount >= MaxTransientRetries) return;
+        var delay = TimeSpan.FromTicks(retryBaseDelay.Ticks * (1L << current.RetryCount));
+        retryItems[itemId] = current with
+        {
+            RetryCount = current.RetryCount + 1,
+            NextEligibleUtc = DateTimeOffset.UtcNow + delay,
+        };
+    }
+
+    private void RequeueDeferredAndRetries(
+        Dictionary<Guid, PendingItemState> deferredItems,
+        Dictionary<Guid, PendingItemState> retryItems)
+    {
+        if (deferredItems.Count == 0 && retryItems.Count == 0) return;
+        lock (gate)
+        {
+            if (disposed) return;
+            foreach (var (id, state) in deferredItems)
+            {
+                pendingItems.TryAdd(id, state);
+            }
+            foreach (var (id, state) in retryItems)
+            {
+                // Retry state supersedes deferred wait if both happened in the same pass, unless a fresh update arrived.
+                if (!pendingItems.TryGetValue(id, out var existing) || existing.RetryCount > 0)
+                {
+                    pendingItems[id] = state;
+                }
+            }
+        }
     }
 
     private IReadOnlyList<BaseItem> GetVisibleItems(User user, Guid[] candidateIds)
@@ -999,8 +1322,8 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         var userRoot = library.GetUserRootFolder();
         if (userRoot is null) return [];
 
-        // Intersect with the user's authorised library folders because passing explicit ItemIds to
-        // InternalItemsQuery can bypass top-level library scoping inside Jellyfin's item query.
+        // Enforce library containment via IsInAllowedLibraries below rather than AncestorIds in SQL,
+        // because newly added items can arrive before BaseItemAncestorIds finishes populating.
         var allowedLibraries = userRoot.GetChildren(user, true)
             .OfType<Folder>()
             .Select(f => f.Id)
@@ -1011,7 +1334,6 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         var queryResult = library.GetItemsResult(new InternalItemsQuery(user)
         {
             Recursive = true,
-            AncestorIds = allowedLibraries,
             ItemIds = candidateIds,
             IncludeItemTypes = PushKinds,
             IsVirtualItem = false,
@@ -1102,7 +1424,41 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
             return true;
         }
 
-        return item.ParentId != Guid.Empty && allowedLibraries.Contains(item.ParentId);
+        if (item.ParentId != Guid.Empty && allowedLibraries.Contains(item.ParentId))
+        {
+            return true;
+        }
+
+        var currentParentId = item.ParentId;
+        var visited = new HashSet<Guid> { item.Id };
+        for (var depth = 0; depth < 6 && currentParentId != Guid.Empty; depth++)
+        {
+            if (!visited.Add(currentParentId))
+            {
+                break;
+            }
+            if (allowedLibraries.Contains(currentParentId))
+            {
+                return true;
+            }
+            var parent = library.GetItemById(currentParentId);
+            if (parent is null)
+            {
+                break;
+            }
+            if (ContainsAnyFolder(library.GetCollectionFolders(parent), allowedLibraries))
+            {
+                return true;
+            }
+            var parentTop = SafeGetTopParent(parent);
+            if (parentTop is not null && allowedLibraries.Contains(parentTop.Id))
+            {
+                return true;
+            }
+            currentParentId = parent.ParentId;
+        }
+
+        return false;
     }
 
     private bool IsInAllowedLibraries(BaseItem item, HashSet<Guid> allowedLibraries)
@@ -1321,6 +1677,114 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         }
     }
 
+    private static bool NeedsMetadataWait(BaseItem item) =>
+        item switch
+        {
+            Episode ep => ep.ParentIndexNumber is null
+                || ep.IndexNumber is null
+                || LooksLikeRawFilename(ep.Name, ep.Path)
+                || (!string.IsNullOrWhiteSpace(ep.Path) && !HasPopulatedMetadata(ep)),
+            Movie movie => LooksLikeRawFilename(movie.Name, movie.Path)
+                || (!string.IsNullOrWhiteSpace(movie.Path) && (!HasPopulatedMetadata(movie) || !HasPrimaryImage(movie))),
+            Series series => LooksLikeRawFilename(series.Name, series.Path)
+                || (!string.IsNullOrWhiteSpace(series.Path) && !HasPopulatedMetadata(series)),
+            _ => false,
+        };
+
+    private static bool HasPrimaryImage(BaseItem item) =>
+        item.ImageInfos?.Any(i => i.Type == ImageType.Primary) == true;
+
+    private static bool HasPopulatedMetadata(BaseItem item) =>
+        item.DateLastRefreshed > DateTime.MinValue
+        || item.ProviderIds is { Count: > 0 }
+        || !string.IsNullOrWhiteSpace(item.Overview);
+
+    private static bool HasVideoExtension(string name) =>
+        name.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".m4v", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".avi", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".webm", StringComparison.OrdinalIgnoreCase)
+        || name.EndsWith(".wmv", StringComparison.OrdinalIgnoreCase);
+
+    private static bool LooksLikeRawFilename(string? name, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return true;
+        }
+        var trimmed = name.Trim();
+        if (HasVideoExtension(trimmed) || ReleaseTagRegex().IsMatch(trimmed) || SeasonEpisodeTokenRegex().IsMatch(trimmed))
+        {
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            var stem = Path.GetFileNameWithoutExtension(path).Trim();
+            if (!string.IsNullOrEmpty(stem) && string.Equals(trimmed, stem, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        if (!trimmed.Contains(' '))
+        {
+            var sepCount = 0;
+            foreach (var ch in trimmed)
+            {
+                if (ch is '.' or '_') sepCount++;
+            }
+            if (sepCount >= 2)
+            {
+                var segments = trimmed.Split(['.', '_'], StringSplitOptions.RemoveEmptyEntries);
+                var longSegments = 0;
+                foreach (var seg in segments)
+                {
+                    if (seg.Length >= 2) longSegments++;
+                }
+                if (segments.Length >= 3 && longSegments >= 2)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static string? TruncateOverview(string? overview)
+    {
+        if (string.IsNullOrWhiteSpace(overview))
+        {
+            return null;
+        }
+        var collapsed = WhitespaceRegex().Replace(overview.Trim(), " ").Trim();
+        if (collapsed.Length == 0)
+        {
+            return null;
+        }
+        if (collapsed.Length <= MaxOverviewLength)
+        {
+            return collapsed;
+        }
+        var cutoff = collapsed.LastIndexOf(' ', MaxOverviewLength - 1);
+        if (cutoff < MaxOverviewLength / 2)
+        {
+            cutoff = MaxOverviewLength - 1;
+        }
+        return collapsed[..cutoff].TrimEnd() + "…";
+    }
+
+    private static int? ToRuntimeMinutes(long? runTimeTicks)
+    {
+        if (runTimeTicks is not > 0)
+        {
+            return null;
+        }
+        var minutes = (int)Math.Round(runTimeTicks.Value / 600_000_000.0);
+        return minutes >= 1 ? minutes : null;
+    }
+
     [GeneratedRegex("^[A-Za-z0-9._:-]{1,128}$")]
     private static partial Regex DeviceIdRegex();
 
@@ -1329,6 +1793,15 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
 
     [GeneratedRegex("^[A-Za-z0-9_-]{16,256}$")]
     private static partial Regex WebhookSecretRegex();
+
+    [GeneratedRegex(@"(?:^|[\s._\-\[\(])(1080p|2160p|720p|480p|4k|web-dl|webrip|bluray|bdrip|remux|hdtv|x264|x265|h264|h265|hevc|av1|aac|dts|atmos|ddp5|10bit|hdr|dv)(?:$|[\s._\-\]\)])", RegexOptions.IgnoreCase)]
+    private static partial Regex ReleaseTagRegex();
+
+    [GeneratedRegex(@"(?:^|[\s._-])S\d{1,2}[\s._-]*E\d{1,3}(?:$|[\s._-])", RegexOptions.IgnoreCase)]
+    private static partial Regex SeasonEpisodeTokenRegex();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhitespaceRegex();
 
     private sealed class BoundedSet<T>(int capacity) where T : notnull
     {

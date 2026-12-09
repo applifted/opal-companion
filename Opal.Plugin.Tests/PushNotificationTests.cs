@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Users;
 using Microsoft.AspNetCore.Http;
@@ -109,7 +110,9 @@ public sealed class PushNotificationTests : IDisposable
     private PushNotificationService CreateService(
         TimeSpan? debounce = null,
         TimeSpan? maxFlushDelay = null,
-        IApplicationPaths? customPaths = null) =>
+        IApplicationPaths? customPaths = null,
+        TimeSpan? metadataWaitTimeout = null,
+        TimeSpan? retryBaseDelay = null) =>
         new(
             customPaths ?? paths.Object,
             library.Object,
@@ -122,7 +125,9 @@ public sealed class PushNotificationTests : IDisposable
             maxFlushDelay,
             httpClient,
             ownsHttpClient: false,
-            standaloneVisibilityCheck: (item, u) => u.Id == userId && userVisibleIds.Contains(item.Id));
+            standaloneVisibilityCheck: (item, u) => u.Id == userId && userVisibleIds.Contains(item.Id),
+            metadataWaitTimeout: metadataWaitTimeout,
+            retryBaseDelay: retryBaseDelay);
 
     private void AddCatalogItem(BaseItem item, Folder folder, bool standaloneVisible = true)
     {
@@ -910,6 +915,324 @@ public sealed class PushNotificationTests : IDisposable
         Assert.Single(handler.Requests);
     }
 
+    [Fact]
+    public async Task RawFilenameEpisodeWaitsForPopulatedMetadataBeforeSending()
+    {
+        using var service = CreateService(
+            debounce: TimeSpan.FromMilliseconds(15),
+            maxFlushDelay: TimeSpan.FromMilliseconds(50),
+            metadataWaitTimeout: TimeSpan.FromSeconds(2));
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "raw_metadata_ch",
+            WebhookSecret = "secret_raw_metadata_ch",
+            NewEpisodes = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        var seriesId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Only Murders in the Building" };
+        var ep = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = seriesId,
+            SeriesName = "Only Murders in the Building",
+            Name = "Only.Murders.in.the.Building.S06E01",
+            Path = "/tv/Only Murders in the Building/Season 6/Only.Murders.in.the.Building.S06E01.mkv",
+            ParentIndexNumber = null,
+            IndexNumber = null,
+        };
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(ep, allowedLibrary);
+
+        // Added before metadata refresh finishes -> deferred instead of pushing raw filename.
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(80);
+        Assert.Empty(handler.Requests);
+
+        // Metadata refresh completes and fires ItemUpdated -> immediately sends clean metadata + overview.
+        ep.Name = "Boxed In";
+        ep.ParentIndexNumber = 6;
+        ep.IndexNumber = 1;
+        ep.Overview = "The trio investigates a suspicious death in the Arconia.";
+        ep.DateLastRefreshed = DateTime.UtcNow;
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = ep });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        Assert.Single(handler.Requests);
+        var root = handler.Requests[0].Body.RootElement;
+        var epJson = root.GetProperty("episodes")[0];
+        Assert.Equal("Boxed In", epJson.GetProperty("name").GetString());
+        Assert.Equal(6, epJson.GetProperty("seasonNumber").GetInt32());
+        Assert.Equal(1, epJson.GetProperty("episodeNumber").GetInt32());
+        Assert.Equal(
+            "The trio investigates a suspicious death in the Arconia.",
+            epJson.GetProperty("overview").GetString());
+    }
+
+    [Fact]
+    public async Task UnmatchedRawFilenameFlushesOnceMetadataWaitTimeoutElapses()
+    {
+        using var service = CreateService(
+            debounce: TimeSpan.FromMilliseconds(15),
+            maxFlushDelay: TimeSpan.FromMilliseconds(40),
+            metadataWaitTimeout: TimeSpan.FromMilliseconds(120));
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "raw_timeout_ch",
+            WebhookSecret = "secret_raw_timeout_ch",
+            NewEpisodes = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        var seriesId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Only Murders in the Building" };
+        var ep = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = seriesId,
+            SeriesName = "Only Murders in the Building",
+            Name = "Only.Murders.in.the.Building.S06E01",
+            Path = "/tv/Only Murders in the Building/Season 6/Only.Murders.in.the.Building.S06E01.mkv",
+            ParentIndexNumber = null,
+            IndexNumber = null,
+        };
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(ep, allowedLibrary);
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = ep });
+        await Task.Delay(50);
+        Assert.Empty(handler.Requests);
+
+        // Even with no ItemUpdated, the bounded metadata wait expires and flushes to the relay.
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task PreExistingVirtualItemSeededOnStartNotifiesWhenFileArrives()
+    {
+        var seriesId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Only Murders in the Building" };
+        var preExistingVirtualEp = new Episode
+        {
+            Id = Guid.NewGuid(),
+            SeriesId = seriesId,
+            SeriesName = "Only Murders in the Building",
+            Name = "Episode 2",
+            ParentIndexNumber = 6,
+            IndexNumber = 2,
+            IsVirtualItem = true,
+        };
+        AddCatalogItem(series, allowedLibrary);
+        AddCatalogItem(preExistingVirtualEp, allowedLibrary);
+
+        library.Setup(l => l.GetItemsResult(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery query) =>
+            {
+                if (query.IsVirtualItem == true && query.ItemIds is not { Length: > 0 })
+                {
+                    return new QueryResult<BaseItem>([preExistingVirtualEp]);
+                }
+                if (query.ItemIds is { Length: > 0 })
+                {
+                    var matched = query.ItemIds
+                        .Select(id => catalog.TryGetValue(id, out var item) ? item : null)
+                        .Where(item => item is not null)
+                        .Cast<BaseItem>()
+                        .ToList();
+                    return new QueryResult<BaseItem>(matched);
+                }
+                return new QueryResult<BaseItem>([]);
+            });
+
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+        await service.WaitForVirtualSeedAsync();
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "virtual_seed_ch",
+            WebhookSecret = "secret_virtual_seed_ch",
+            NewEpisodes = true,
+            EpisodesScope = "all",
+        }, out _));
+
+        // File lands and Jellyfin only fires ItemUpdated (no ItemAdded because virtual placeholder existed).
+        preExistingVirtualEp.IsVirtualItem = false;
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = preExistingVirtualEp });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        Assert.Single(handler.Requests);
+        Assert.Equal(2, handler.Requests[0].Body.RootElement.GetProperty("episodes")[0].GetProperty("episodeNumber").GetInt32());
+    }
+
+    [Fact]
+    public async Task TemporarilyNonVisibleItemIsDeferredAndNotifiesOnceVisibleOnUpdate()
+    {
+        using var service = CreateService(
+            debounce: TimeSpan.FromMilliseconds(15),
+            maxFlushDelay: TimeSpan.FromMilliseconds(40),
+            metadataWaitTimeout: TimeSpan.FromSeconds(2));
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "deferred_vis_ch",
+            WebhookSecret = "secret_deferred_vis_ch",
+            NewMovies = true,
+        }, out _));
+
+        var movie = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dune",
+            ProductionYear = 2021,
+            Overview = "Paul Atreides arrives on Arrakis.",
+            ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "438631" },
+            ImageInfos = [new ItemImageInfo { Type = ImageType.Primary, Path = "/images/dune.jpg" }],
+        };
+        AddCatalogItem(movie, allowedLibrary, standaloneVisible: false);
+
+        // Initially invisible (e.g. unrated under BlockUnratedItems before TMDB sets OfficialRating).
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = movie });
+        await Task.Delay(80);
+        Assert.Empty(handler.Requests);
+
+        // Metadata refresh supplies rating -> becomes visible and emits ItemUpdated.
+        userVisibleIds.Add(movie.Id);
+        library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = movie });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        Assert.Single(handler.Requests);
+        Assert.Equal("Dune", handler.Requests[0].Body.RootElement.GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public async Task TransientRelayFailureRetriesWhileGonePrunesWithoutRetry()
+    {
+        using var service = CreateService(
+            debounce: TimeSpan.FromMilliseconds(15),
+            maxFlushDelay: TimeSpan.FromMilliseconds(30),
+            metadataWaitTimeout: TimeSpan.Zero,
+            retryBaseDelay: TimeSpan.FromMilliseconds(30));
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "retry_ch_1",
+            WebhookSecret = "secret_retry_ch_1",
+            NewMovies = true,
+        }, out _));
+
+        handler.StatusForAttempt = attempt => attempt == 1 ? HttpStatusCode.BadGateway : HttpStatusCode.OK;
+
+        var movie1 = new Movie { Id = Guid.NewGuid(), Name = "Dune", ProductionYear = 2021 };
+        AddCatalogItem(movie1, allowedLibrary);
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = movie1 });
+
+        await WaitForAsync(() => handler.Requests.Count >= 2);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, r => Assert.Equal("Dune", r.Body.RootElement.GetProperty("title").GetString()));
+
+        // 410 Gone prunes immediately and never schedules a retry.
+        handler.Requests.Clear();
+        handler.StatusForAttempt = _ => HttpStatusCode.Gone;
+        var movie2 = new Movie { Id = Guid.NewGuid(), Name = "Arrival", ProductionYear = 2016 };
+        AddCatalogItem(movie2, allowedLibrary);
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = movie2 });
+
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+        await Task.Delay(120);
+        Assert.Single(handler.Requests);
+        var (testSent, testFailed) = await service.SendTestAsync(userId);
+        Assert.Equal((0, 0), (testSent, testFailed));
+    }
+
+    [Fact]
+    public async Task MoviePayloadIncludesYearRuntimeMinutesAndTruncatedOverview()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "rich_movie_ch",
+            WebhookSecret = "secret_rich_movie_ch",
+            NewMovies = true,
+        }, out _));
+
+        var longOverview = string.Join(' ', Enumerable.Repeat("Arrakis desert spice", 20));
+        var movie = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dune",
+            ProductionYear = 2021,
+            RunTimeTicks = TimeSpan.FromMinutes(155).Ticks,
+            Overview = "  " + longOverview + "\n\n",
+        };
+        AddCatalogItem(movie, allowedLibrary);
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = movie });
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+
+        var root = handler.Requests[0].Body.RootElement;
+        Assert.Equal("movie", root.GetProperty("kind").GetString());
+        Assert.Equal("Dune", root.GetProperty("title").GetString());
+        Assert.Equal(2021, root.GetProperty("year").GetInt32());
+        Assert.Equal(155, root.GetProperty("runtimeMinutes").GetInt32());
+        var overview = root.GetProperty("overview").GetString();
+        Assert.NotNull(overview);
+        Assert.True(overview!.Length <= 201);
+        Assert.EndsWith("…", overview);
+    }
+
+    [Fact]
+    public async Task NestedMovieWithoutCollectionFoldersPassesLibraryCheckViaParentChain()
+    {
+        using var service = CreateService();
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.True(service.TryRegister(userId, new PushRegistrationRequest
+        {
+            DeviceId = "iphone-1",
+            ChannelId = "nested_movie_ch",
+            WebhookSecret = "secret_nested_movie_ch",
+            NewMovies = true,
+        }, out _));
+
+        var outerFolder = new Folder { Id = Guid.NewGuid(), Name = "Movies", ParentId = allowedLibraryId };
+        var movieSubfolder = new Folder { Id = Guid.NewGuid(), Name = "Dune (2021)", ParentId = outerFolder.Id };
+        var nestedMovie = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Dune",
+            ProductionYear = 2021,
+            ParentId = movieSubfolder.Id,
+        };
+        catalog[outerFolder.Id] = outerFolder;
+        catalog[movieSubfolder.Id] = movieSubfolder;
+        // Do NOT add nestedMovie to itemLibraryMap so GetCollectionFolders returns empty!
+        catalog[nestedMovie.Id] = nestedMovie;
+        userVisibleIds.Add(nestedMovie.Id);
+
+        library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = nestedMovie });
+        await WaitForAsync(() => handler.Requests.Count >= 1);
+
+        Assert.Single(handler.Requests);
+        Assert.Equal("Dune", handler.Requests[0].Body.RootElement.GetProperty("title").GetString());
+    }
+
     private sealed class TrackingHttpClient(HttpMessageHandler handler) : HttpClient(handler)
     {
         public bool IsDisposed { get; private set; }
@@ -946,6 +1269,7 @@ public sealed class PushNotificationTests : IDisposable
     {
         private int requestAttempt;
         public HttpStatusCode StatusToReturn { get; set; } = HttpStatusCode.OK;
+        public Func<int, HttpStatusCode>? StatusForAttempt { get; set; }
         public string ResponseJson { get; set; } = """{"ok":true,"sent":1,"failed":0,"pruned":0}""";
         public TimeSpan DelayPerRequest { get; set; } = TimeSpan.Zero;
         public Func<int, Task>? OnBeforeRequest { get; set; }
@@ -971,7 +1295,8 @@ public sealed class PushNotificationTests : IDisposable
             {
                 Requests.Add((request.RequestUri?.ToString() ?? string.Empty, JsonDocument.Parse(raw)));
             }
-            return new HttpResponseMessage(StatusToReturn)
+            var status = StatusForAttempt?.Invoke(attempt) ?? StatusToReturn;
+            return new HttpResponseMessage(status)
             {
                 Content = new StringContent(ResponseJson, Encoding.UTF8, "application/json"),
             };
