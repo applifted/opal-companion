@@ -323,7 +323,8 @@ public sealed class Phase2Tests : IDisposable
         services.Add(journal);
         services.Add(push);
         return new OpalController(users.Object, library, dto, new Mock<ITVSeriesManager>().Object,
-            new Mock<IUserViewManager>().Object, playlists, journal, push)
+            new Mock<IUserViewManager>().Object, new Mock<IUserDataManager>().Object,
+            new Mock<ISimilarItemsManager>().Object, playlists, journal, push)
         {
             ControllerContext = new ControllerContext
             {

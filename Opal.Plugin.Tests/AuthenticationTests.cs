@@ -41,6 +41,8 @@ public sealed class AuthenticationTests
             new Mock<IDtoService>().Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
+            userData.Object,
+            new Mock<ISimilarItemsManager>(MockBehavior.Strict).Object,
             new Mock<IPlaylistManager>().Object,
             journal,
             push);
@@ -56,6 +58,8 @@ public sealed class AuthenticationTests
         Assert.IsType<UnauthorizedResult>(controller.Capabilities());
         Assert.IsType<UnauthorizedResult>(controller.Home());
         Assert.IsType<UnauthorizedResult>(controller.Changes());
+        Assert.IsType<UnauthorizedResult>(await controller.Detail(Guid.NewGuid().ToString("N")));
+        Assert.IsType<UnauthorizedResult>(controller.Hydrate(new HydrateRequest { ItemIds = [Guid.NewGuid().ToString("N")] }));
         Assert.IsType<UnauthorizedResult>(controller.Collections());
         Assert.IsType<UnauthorizedResult>(controller.Playlists());
         Assert.IsType<UnauthorizedResult>(await controller.RemovePlaylistItem(Guid.NewGuid(), Guid.NewGuid()));
