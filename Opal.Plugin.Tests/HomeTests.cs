@@ -9,6 +9,7 @@ using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Library;
@@ -204,7 +205,7 @@ public sealed class HomeEndpointTests : IDisposable
         services.Add(journal);
         services.Add(push);
         return new OpalController(users, library, dto ?? new Mock<IDtoService>().Object, series, views, userData,
-            new Mock<ISimilarItemsManager>().Object, journal, push, entityAccess ?? new FakeCompanionEntityAccess())
+            new Mock<ISimilarItemsManager>().Object, new Mock<IPlaylistManager>().Object, journal, push, entityAccess ?? new FakeCompanionEntityAccess())
         {
             ControllerContext = new ControllerContext
             {

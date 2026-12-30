@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -79,7 +80,8 @@ public sealed class HydrateTests : IDisposable
             users.Object, library.Object, dto.Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
-            userData.Object, new Mock<ISimilarItemsManager>().Object, journal, push, entityAccess)
+            userData.Object, new Mock<ISimilarItemsManager>().Object,
+            new Mock<IPlaylistManager>().Object, journal, push, entityAccess)
         {
             ControllerContext = new ControllerContext
             {

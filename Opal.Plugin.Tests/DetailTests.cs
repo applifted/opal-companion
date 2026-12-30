@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
@@ -109,7 +110,7 @@ public sealed class DetailTests : IDisposable
             users.Object, library.Object, dto.Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
-            userData.Object, similarItems.Object, journal, push, entityAccess)
+            userData.Object, similarItems.Object, new Mock<IPlaylistManager>().Object, journal, push, entityAccess)
         {
             ControllerContext = new ControllerContext { HttpContext = httpContext },
         };

@@ -3,6 +3,7 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.TV;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -42,6 +43,7 @@ public sealed class AuthenticationTests
             new Mock<IUserViewManager>().Object,
             userData.Object,
             new Mock<ISimilarItemsManager>(MockBehavior.Strict).Object,
+            new Mock<IPlaylistManager>().Object,
             journal,
             push);
         controller.ControllerContext = new ControllerContext
@@ -58,6 +60,10 @@ public sealed class AuthenticationTests
         Assert.IsType<UnauthorizedResult>(controller.Changes());
         Assert.IsType<UnauthorizedResult>(await controller.Detail(Guid.NewGuid().ToString("N")));
         Assert.IsType<UnauthorizedResult>(controller.Hydrate(new HydrateRequest { ItemIds = [Guid.NewGuid().ToString("N")] }));
+        Assert.IsType<UnauthorizedResult>(controller.Collections());
+        Assert.IsType<UnauthorizedResult>(controller.Playlists());
+        Assert.IsType<UnauthorizedResult>(await controller.RemovePlaylistItem(Guid.NewGuid(), Guid.NewGuid()));
+        Assert.IsType<UnauthorizedResult>(controller.Person(Guid.NewGuid()));
         Assert.IsType<UnauthorizedResult>(controller.RegisterPush(new PushRegistrationRequest()));
         Assert.IsType<UnauthorizedResult>(controller.UnregisterPush("device-1"));
         Assert.IsType<UnauthorizedResult>(await controller.TestPush());
