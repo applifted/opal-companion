@@ -5,6 +5,8 @@ using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Primitives;
@@ -18,6 +20,8 @@ internal interface ICompanionEntityAccess
     IReadOnlyList<BaseItem> GetLocalTrailers(BaseItem item, User user);
     IReadOnlyList<BaseItem> GetSpecialFeatures(BaseItem item, User user);
     bool IsVisibleStandalone(BaseItem item, User user);
+    IReadOnlyList<Tuple<LinkedChild, BaseItem>> GetManageableItems(Playlist playlist);
+    Task RefreshMetadataAsync(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken);
 }
 
 internal sealed class JellyfinCompanionEntityAccess : ICompanionEntityAccess
@@ -39,6 +43,12 @@ internal sealed class JellyfinCompanionEntityAccess : ICompanionEntityAccess
             .ToList();
 
     public bool IsVisibleStandalone(BaseItem item, User user) => item.IsVisibleStandalone(user);
+
+    public IReadOnlyList<Tuple<LinkedChild, BaseItem>> GetManageableItems(Playlist playlist) =>
+        playlist.GetManageableItems();
+
+    public Task RefreshMetadataAsync(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken) =>
+        item.RefreshMetadata(options, cancellationToken);
 }
 
 public sealed class HydrateRequest

@@ -12,9 +12,11 @@ using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Library;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
@@ -39,11 +41,17 @@ public sealed class OpalController : ControllerBase
     internal static DtoOptions HomeOptions => ListOptions;
     internal static DtoOptions PersonCreditOptions => new()
     {
-        Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
-            ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds, ItemFields.People],
+        Fields = [.. ListOptions.Fields, ItemFields.People],
         EnableUserData = true,
     };
-    private static DtoOptions MinimalOptions => new() { Fields = [], EnableUserData = false };
+    internal static DtoOptions MinimalOptions => new()
+    {
+        Fields = [],
+        EnableUserData = false,
+        EnableImages = true,
+        ImageTypes = [ImageType.Primary],
+        ImageTypeLimit = 1,
+    };
     internal static DtoOptions FullDetailOptions => new();
     internal static DtoOptions SeasonDetailOptions => new()
     {
@@ -103,7 +111,11 @@ public sealed class OpalController : ControllerBase
     private readonly VisualHintsService? visualHints;
     private readonly PlaybackHintsService? playbackHints;
     private readonly InventoryIndexCache inventoryCache;
+    private readonly IProviderManager? providerManager;
+    private readonly IFileSystem? fileSystem;
     private readonly ICompanionEntityAccess entityAccess;
+
+    internal TimeSpan PersonRefreshOnDemandTimeout { get; init; } = TimeSpan.FromSeconds(3);
 
     [ActivatorUtilitiesConstructor]
     public OpalController(
@@ -119,8 +131,10 @@ public sealed class OpalController : ControllerBase
         PushNotificationService push,
         VisualHintsService? visualHints = null,
         PlaybackHintsService? playbackHints = null,
+        IProviderManager? providerManager = null,
+        IFileSystem? fileSystem = null,
         InventoryIndexCache? inventoryCache = null)
-        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, inventoryCache: inventoryCache)
+        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, providerManager, fileSystem, inventoryCache)
     {
     }
 
@@ -138,6 +152,8 @@ public sealed class OpalController : ControllerBase
         VisualHintsService? visualHints,
         PlaybackHintsService? playbackHints,
         ICompanionEntityAccess? entityAccess,
+        IProviderManager? providerManager = null,
+        IFileSystem? fileSystem = null,
         InventoryIndexCache? inventoryCache = null)
     {
         this.users = users;
@@ -153,6 +169,8 @@ public sealed class OpalController : ControllerBase
         this.visualHints = visualHints;
         this.playbackHints = playbackHints;
         this.inventoryCache = inventoryCache ?? new InventoryIndexCache();
+        this.providerManager = providerManager;
+        this.fileSystem = fileSystem;
         this.entityAccess = entityAccess ?? JellyfinCompanionEntityAccess.Instance;
     }
 
@@ -973,14 +991,20 @@ public sealed class OpalController : ControllerBase
             EnableTotalRecordCount = false,
         }).Items;
 
-        var result = new List<CollectionBundleItem>(boxes.Count);
+        var validBoxes = new List<BoxSet>(boxes.Count);
         var seenBoxes = new HashSet<Guid>();
         foreach (var item in boxes)
         {
-            if (item is not BoxSet box || string.IsNullOrEmpty(box.Name) || !seenBoxes.Add(box.Id))
+            if (item is BoxSet box && !string.IsNullOrEmpty(box.Name) && seenBoxes.Add(box.Id))
             {
-                continue;
+                validBoxes.Add(box);
             }
+        }
+
+        var primaryImageTags = GetPrimaryImageTags(validBoxes.ToArray<BaseItem>(), user);
+        var result = new List<CollectionBundleItem>(validBoxes.Count);
+        foreach (var box in validBoxes)
+        {
             var children = box.GetChildren(user, true, new InternalItemsQuery(user)
             {
                 IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
@@ -1002,11 +1026,10 @@ public sealed class OpalController : ControllerBase
                     seriesIds.Add(childId);
                 }
             }
-            var primaryImageTag = dto.GetBaseItemDto(box, MinimalOptions, user)?.ImageTags?.GetValueOrDefault(ImageType.Primary);
             result.Add(new CollectionBundleItem(
                 FormatId(box.Id),
                 box.Name,
-                primaryImageTag,
+                primaryImageTags.GetValueOrDefault(box.Id),
                 memberIds.ToArray(),
                 seriesIds.ToArray()));
         }
@@ -1020,7 +1043,9 @@ public sealed class OpalController : ControllerBase
         var user = CurrentUser;
         if (user is null) return Unauthorized();
         var userPlaylists = playlists.GetPlaylists(user.Id)
-            .Where(playlist => IsVideoPlaylist(playlist) && CanReadPlaylist(playlist, user))
+            .Where(playlist => IsVideoPlaylist(playlist) && CanReadPlaylist(playlist, user, entityAccess))
+            .OrderBy(p => string.IsNullOrEmpty(p.SortName) ? p.Name ?? string.Empty : p.SortName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(p => p.Id)
             .ToArray();
         var normalizedByPlaylist = new List<(Playlist Playlist, NormalizedPlaylist Normalized)>(userPlaylists.Length);
         var cacheableItems = new Dictionary<Guid, BaseItem>();
@@ -1028,8 +1053,8 @@ public sealed class OpalController : ControllerBase
 
         foreach (var playlist in userPlaylists)
         {
-            var entries = playlist.GetManageableItems()
-                .Where(entry => entry.Item2.IsVisibleStandalone(user))
+            var entries = entityAccess.GetManageableItems(playlist)
+                .Where(entry => entityAccess.IsVisibleStandalone(entry.Item2, user))
                 .Select(entry => (EntryId: entry.Item1.ItemId, Item: entry.Item2));
             var normalized = NormalizePlaylistEntries(entries);
             normalizedByPlaylist.Add((playlist, normalized));
@@ -1057,13 +1082,14 @@ public sealed class OpalController : ControllerBase
             }).Items;
             foreach (var series in fetchedSeries)
             {
-                if (series.IsVisibleStandalone(user))
+                if (entityAccess.IsVisibleStandalone(series, user))
                 {
                     cacheableItems.TryAdd(series.Id, series);
                 }
             }
         }
 
+        var primaryImageTags = GetPrimaryImageTags(userPlaylists.ToArray<BaseItem>(), user);
         var visibleTitleIds = cacheableItems.Keys.Select(FormatId).ToHashSet(StringComparer.Ordinal);
         var bundle = new List<PlaylistBundleItem>(normalizedByPlaylist.Count);
         foreach (var (playlist, normalized) in normalizedByPlaylist)
@@ -1072,13 +1098,12 @@ public sealed class OpalController : ControllerBase
             var entryIdsByItem = normalized.EntryIdsByItem
                 .Where(kv => visibleTitleIds.Contains(kv.Key))
                 .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
-            var primaryImageTag = dto.GetBaseItemDto(playlist, MinimalOptions, user)?.ImageTags?.GetValueOrDefault(ImageType.Primary);
             bundle.Add(new PlaylistBundleItem(
                 FormatId(playlist.Id),
                 playlist.Name ?? string.Empty,
                 playlist.Overview,
                 playlist.DateCreated == default ? null : playlist.DateCreated,
-                primaryImageTag,
+                primaryImageTags.GetValueOrDefault(playlist.Id),
                 itemIds,
                 entryIdsByItem));
         }
@@ -1089,37 +1114,64 @@ public sealed class OpalController : ControllerBase
         return Ok(new { Playlists = bundle, Items = itemDtos });
     }
 
+    private Dictionary<Guid, string?> GetPrimaryImageTags(IReadOnlyList<BaseItem> items, User user)
+    {
+        if (items.Count == 0)
+        {
+            return [];
+        }
+        var dtos = dto.GetBaseItemDtos(items, MinimalOptions, user);
+        if (dtos is null)
+        {
+            return [];
+        }
+        var tags = new Dictionary<Guid, string?>(dtos.Count);
+        foreach (var entry in dtos)
+        {
+            tags.TryAdd(entry.Id, entry.ImageTags?.GetValueOrDefault(ImageType.Primary));
+        }
+        return tags;
+    }
+
     [HttpDelete("Playlists/{playlistId:guid}/Items/{itemId:guid}")]
     public async Task<IActionResult> RemovePlaylistItem(Guid playlistId, Guid itemId)
     {
         var user = CurrentUser;
         if (user is null) return Unauthorized();
         var playlist = playlists.GetPlaylistForUser(playlistId, user.Id);
-        if (playlist is null) return NotFound();
+        if (playlist is null || !entityAccess.IsVisibleStandalone(playlist, user)) return NotFound();
         if (!CanEditPlaylist(playlist, user)) return StatusCode(403);
 
         var entryIds = MatchingPlaylistEntryIds(
-            playlist.GetManageableItems()
-                .Where(entry => entry.Item2.IsVisibleStandalone(user))
+            entityAccess.GetManageableItems(playlist)
+                .Where(entry => entityAccess.IsVisibleStandalone(entry.Item2, user))
                 .Select(entry => (EntryId: entry.Item1.ItemId, Item: entry.Item2)),
             itemId);
         if (entryIds.Length > 0)
         {
-            await playlists.RemoveItemFromPlaylistAsync(FormatId(playlistId), entryIds).ConfigureAwait(false);
+            try
+            {
+                await playlists.RemoveItemFromPlaylistAsync(FormatId(playlistId), entryIds).ConfigureAwait(false);
+            }
+            catch (ArgumentException)
+            {
+                return NotFound();
+            }
         }
         return NoContent();
     }
 
     [HttpGet("Person/{id:guid}")]
-    public IActionResult Person(Guid id)
+    public async Task<IActionResult> Person(Guid id, CancellationToken cancellationToken = default)
     {
         var user = CurrentUser;
         if (user is null) return Unauthorized();
-        var person = library.GetItemById(id);
-        if (person is not MediaBrowser.Controller.Entities.Person || !person.IsVisible(user))
+        if (library.GetItemById(id) is not MediaBrowser.Controller.Entities.Person person || !person.IsVisible(user))
         {
             return NotFound();
         }
+
+        await RefreshPersonOnDemandIfNeededAsync(person, cancellationToken).ConfigureAwait(false);
 
         var root = library.GetUserRootFolder();
         var creditOptions = PersonCreditOptions;
@@ -1129,7 +1181,7 @@ public sealed class OpalController : ControllerBase
             PersonIds = [id],
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
             CollapseBoxSetItems = false,
-            OrderBy = [(ItemSortBy.ProductionYear, SortOrder.Descending), (ItemSortBy.SortName, SortOrder.Descending)],
+            OrderBy = [(ItemSortBy.ProductionYear, SortOrder.Descending), (ItemSortBy.SortName, SortOrder.Ascending)],
             DtoOptions = creditOptions,
             EnableTotalRecordCount = false,
         }).Items;
@@ -1139,6 +1191,7 @@ public sealed class OpalController : ControllerBase
             Recursive = true,
             PersonIds = [id],
             IncludeItemTypes = [BaseItemKind.Episode],
+            IsVirtualItem = false,
             EnableTotalRecordCount = false,
         }).Items;
         var episodeCounts = AggregateEpisodeCounts(episodes);
@@ -1155,7 +1208,12 @@ public sealed class OpalController : ControllerBase
                 CollapseBoxSetItems = false,
                 DtoOptions = ListOptions,
                 EnableTotalRecordCount = false,
-            }).Items.Where(item => item.IsVisibleStandalone(user)).ToArray();
+            }).Items
+                .Where(item => entityAccess.IsVisibleStandalone(item, user))
+                .DistinctBy(item => item.Id)
+                .OrderBy(item => string.IsNullOrEmpty(item.SortName) ? item.Name ?? string.Empty : item.SortName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(item => item.Id)
+                .ToArray();
 
         var visibleSeriesIds = titleIds.Concat(guestSeries.Select(item => item.Id)).ToHashSet();
         return Ok(new
@@ -1169,20 +1227,53 @@ public sealed class OpalController : ControllerBase
         });
     }
 
+    private async Task RefreshPersonOnDemandIfNeededAsync(MediaBrowser.Controller.Entities.Person person, CancellationToken cancellationToken)
+    {
+        if (fileSystem is null || providerManager is null)
+        {
+            return;
+        }
+
+        var hasMetadata = !string.IsNullOrWhiteSpace(person.Overview) && person.HasImage(ImageType.Primary, 0);
+        if (hasMetadata || (DateTime.UtcNow - person.DateLastRefreshed).TotalDays < 3)
+        {
+            return;
+        }
+
+        var options = new MetadataRefreshOptions(new DirectoryService(fileSystem))
+        {
+            MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+            ImageRefreshMode = MetadataRefreshMode.FullRefresh,
+            ForceSave = true,
+        };
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(PersonRefreshOnDemandTimeout);
+
+        try
+        {
+            await entityAccess.RefreshMetadataAsync(person, options, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            providerManager.QueueRefresh(person.Id, options, RefreshPriority.High);
+        }
+    }
+
     internal static string FormatId(Guid id) => id.ToString("N", CultureInfo.InvariantCulture);
 
     internal static bool IsVideoPlaylist(Playlist playlist) =>
-        playlist.PlaylistMediaType != MediaType.Audio && playlist.MediaType != MediaType.Audio;
+        playlist.PlaylistMediaType is MediaType.Video or MediaType.Unknown;
 
-    internal static bool CanReadPlaylist(Playlist playlist, User user) =>
-        playlist.IsVisibleStandalone(user)
+    internal static bool CanReadPlaylist(Playlist playlist, User user, ICompanionEntityAccess? access = null) =>
+        (access?.IsVisibleStandalone(playlist, user) ?? playlist.IsVisibleStandalone(user))
         && (playlist.OpenAccess
             || playlist.OwnerUserId == user.Id
-            || playlist.Shares.Any(share => share.UserId == user.Id));
+            || playlist.Shares?.Any(share => share.UserId == user.Id) == true);
 
     internal static bool CanEditPlaylist(Playlist playlist, User user) =>
         playlist.OwnerUserId == user.Id
-        || playlist.Shares.Any(share => share.UserId == user.Id && share.CanEdit);
+        || playlist.Shares?.Any(share => share.UserId == user.Id && share.CanEdit) == true;
 
     internal static NormalizedPlaylist NormalizePlaylistEntries(IEnumerable<(Guid? EntryId, BaseItem Item)> entries)
     {
