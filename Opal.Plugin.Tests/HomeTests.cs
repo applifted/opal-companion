@@ -99,7 +99,7 @@ public sealed class HomeEndpointTests : IDisposable
 
     public void Dispose() => services.ForEach(service => service.Dispose());
 
-    [Fact] public void LatestShowsAreRequestedPerTvLibraryAndLatestMoviesAcrossLibraries()
+    [Fact] public async Task LatestShowsAreRequestedPerTvLibraryAndLatestMoviesAcrossLibraries()
     {
         var user = new User("viewer", "auth", "reset");
         var tv = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
@@ -125,7 +125,7 @@ public sealed class HomeEndpointTests : IDisposable
             .Callback<LatestItemsQuery, DtoOptions>((query, _) => requests.Add(query))
             .Returns([]);
 
-        var result = Controller(user, users.Object, library.Object, series.Object, views.Object).Home(limit: 12);
+        var result = await Controller(user, users.Object, library.Object, series.Object, views.Object).Home(limit: 12);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(resumeQuery);
@@ -143,12 +143,13 @@ public sealed class HomeEndpointTests : IDisposable
     {
         var paths = new Mock<IApplicationPaths>();
         paths.SetupGet(p => p.DataPath).Returns(Path.GetTempPath());
-        var journal = new ChangeJournal(paths.Object, library, new Mock<IUserDataManager>().Object);
-        var push = new PushNotificationService(paths.Object, library, users, new Mock<IUserDataManager>().Object,
+        var userData = new Mock<IUserDataManager>();
+        var journal = new ChangeJournal(paths.Object, library, userData.Object);
+        var push = new PushNotificationService(paths.Object, library, users, userData.Object,
             new Mock<IServerApplicationHost>().Object, NullLogger<PushNotificationService>.Instance);
         services.Add(journal);
         services.Add(push);
-        return new OpalController(users, library, new Mock<IDtoService>().Object, series, views, journal, push)
+        return new OpalController(users, library, new Mock<IDtoService>().Object, series, views, userData.Object, journal, push)
         {
             ControllerContext = new ControllerContext
             {

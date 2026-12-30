@@ -484,6 +484,7 @@ public sealed class PushNotificationTests : IDisposable
             new Mock<IDtoService>().Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
+            userData.Object,
             journal,
             service);
         controller.ControllerContext = new ControllerContext

@@ -40,6 +40,7 @@ public sealed class AuthenticationTests
             new Mock<IDtoService>().Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
+            userData.Object,
             journal,
             push);
         controller.ControllerContext = new ControllerContext
@@ -52,8 +53,11 @@ public sealed class AuthenticationTests
         };
 
         Assert.IsType<UnauthorizedResult>(controller.Capabilities());
-        Assert.IsType<UnauthorizedResult>(controller.Home());
+        Assert.IsType<UnauthorizedResult>(await controller.Home());
         Assert.IsType<UnauthorizedResult>(controller.Changes());
+        Assert.IsType<UnauthorizedResult>(controller.Reconcile());
+        Assert.IsType<UnauthorizedResult>(controller.Reconcile("Movie:0"));
+        Assert.IsType<UnauthorizedResult>(controller.Inventory());
         Assert.IsType<UnauthorizedResult>(controller.RegisterPush(new PushRegistrationRequest()));
         Assert.IsType<UnauthorizedResult>(controller.UnregisterPush("device-1"));
         Assert.IsType<UnauthorizedResult>(await controller.TestPush());
