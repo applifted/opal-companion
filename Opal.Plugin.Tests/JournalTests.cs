@@ -1,4 +1,5 @@
 using Opal.Plugin;
+using Jellyfin.Data.Enums;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Entities;
@@ -140,6 +141,35 @@ public sealed class JournalTests : IDisposable
         var idlePage = journal.Read(user, "policy", playlistsPage.Cursor, 10);
         Assert.False(idlePage.CollectionsChanged);
         Assert.False(idlePage.PlaylistsChanged);
+    }
+    [Fact] public void NonVideoPlaylistEventsDoNotSignalPlaylistsChangedOrExpireCursor()
+    {
+        var cursor = journal.Read(user, "policy", null, 10).Cursor;
+        foreach (var mediaType in new[] { MediaType.Audio, MediaType.Photo, MediaType.Book })
+        {
+            var nonVideo = new Playlist { Id = Guid.NewGuid() };
+            nonVideo.SetMediaType(mediaType);
+            library.Raise(l => l.ItemUpdated += null, library.Object,
+                new ItemChangeEventArgs { Item = nonVideo });
+        }
+
+        var ignoredPage = journal.Read(user, "policy", cursor, 10);
+        Assert.Empty(ignoredPage.Ids);
+        Assert.Empty(ignoredPage.MetadataIds);
+        Assert.False(ignoredPage.CollectionsChanged);
+        Assert.False(ignoredPage.PlaylistsChanged);
+
+        foreach (var mediaType in new[] { MediaType.Video, MediaType.Unknown })
+        {
+            var video = new Playlist { Id = Guid.NewGuid() };
+            video.SetMediaType(mediaType);
+            library.Raise(l => l.ItemUpdated += null, library.Object,
+                new ItemChangeEventArgs { Item = video });
+            var page = journal.Read(user, "policy", ignoredPage.Cursor, 10);
+            Assert.Empty(page.Ids);
+            Assert.True(page.PlaylistsChanged);
+            ignoredPage = page;
+        }
     }
     [Fact] public void BatchUpperBoundExcludesNewEventsUntilNextPoll()
     {

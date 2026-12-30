@@ -66,7 +66,7 @@ public sealed class AuthenticationTests
         Assert.IsType<UnauthorizedResult>(controller.Collections());
         Assert.IsType<UnauthorizedResult>(controller.Playlists());
         Assert.IsType<UnauthorizedResult>(await controller.RemovePlaylistItem(Guid.NewGuid(), Guid.NewGuid()));
-        Assert.IsType<UnauthorizedResult>(controller.Person(Guid.NewGuid()));
+        Assert.IsType<UnauthorizedResult>(await controller.Person(Guid.NewGuid()));
         Assert.IsType<UnauthorizedResult>(controller.RegisterPush(new PushRegistrationRequest()));
         Assert.IsType<UnauthorizedResult>(controller.UnregisterPush("device-1"));
         Assert.IsType<UnauthorizedResult>(await controller.TestPush());

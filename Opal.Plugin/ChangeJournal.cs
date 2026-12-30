@@ -75,9 +75,12 @@ public sealed class ChangeJournal : IHostedService, IDisposable
             Append(args.Item.Id, null, ChangeEntryKind.Collection);
             return;
         }
-        if (args.Item is Playlist)
+        if (args.Item is Playlist playlist)
         {
-            Append(args.Item.Id, null, ChangeEntryKind.Playlist);
+            if (OpalController.IsVideoPlaylist(playlist))
+            {
+                Append(playlist.Id, null, ChangeEntryKind.Playlist);
+            }
             return;
         }
         if (ExpiresEpoch(args.Item))
