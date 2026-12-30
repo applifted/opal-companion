@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Trickplay;
 using MediaBrowser.Controller.TV;
@@ -366,6 +367,8 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
             userData.Object,
+            new Mock<ISimilarItemsManager>().Object,
+            new Mock<IPlaylistManager>().Object,
             journal,
             push)
         {
@@ -596,7 +599,8 @@ public sealed class Phase3VisualAndPlaybackHintsTests : IDisposable
             new Mock<IServerApplicationHost>().Object, NullLogger<PushNotificationService>.Instance);
         var hintsService = new VisualHintsService(paths.Object, processor.Object);
         var controller = new OpalController(users.Object, library.Object, dto.Object, tv.Object, views.Object,
-            userData.Object, journal, push, hintsService)
+            userData.Object, new Mock<ISimilarItemsManager>().Object, new Mock<IPlaylistManager>().Object,
+            journal, push, hintsService, playbackHints: null, entityAccess: new FakeCompanionEntityAccess())
         {
             ControllerContext = new ControllerContext
             {

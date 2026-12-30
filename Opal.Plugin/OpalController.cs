@@ -1,36 +1,173 @@
-using Jellyfin.Data;
-
-using MediaBrowser.Controller.TV;
-
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
-using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Library;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Opal.Plugin;
 
 [ApiController, Authorize, Route("Opal")]
-public sealed class OpalController(IUserManager users, ILibraryManager library, IDtoService dto,
-    ITVSeriesManager tv, IUserViewManager views, IUserDataManager userData, ChangeJournal journal,
-    PushNotificationService push, VisualHintsService? visualHints = null, PlaybackHintsService? playbackHints = null) : ControllerBase
+public sealed class OpalController : ControllerBase
 {
+    private const int MaxHydrateItems = 32;
     private static readonly BaseItemKind[] Kinds = [BaseItemKind.Movie, BaseItemKind.Series, BaseItemKind.Season, BaseItemKind.Episode];
-    // The fields Opal stores for a list item, so Home and Changes keep full details on demand.
-    private static DtoOptions ListOptions => new() { Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
-        ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds], EnableUserData = true };
+    // The fields Opal stores for a list item, so Home and Changes match ItemField.list.
+    private static DtoOptions ListOptions => new()
+    {
+        Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+            ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.RemoteTrailers, ItemFields.ProviderIds],
+        EnableUserData = true,
+    };
     internal static DtoOptions ChangesOptions => ListOptions;
+    internal static DtoOptions HomeOptions => ListOptions;
+    internal static DtoOptions PersonCreditOptions => new()
+    {
+        Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+            ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.ProviderIds, ItemFields.People],
+        EnableUserData = true,
+    };
+    private static DtoOptions MinimalOptions => new() { Fields = [], EnableUserData = false };
+    internal static DtoOptions FullDetailOptions => new();
+    internal static DtoOptions SeasonDetailOptions => new()
+    {
+        Fields = [ItemFields.DateCreated, ItemFields.ParentId, ItemFields.OriginalTitle,
+            ItemFields.RemoteTrailers, ItemFields.LocalTrailerCount, ItemFields.SpecialFeatureCount],
+        EnableUserData = true,
+    };
+    internal static DtoOptions EpisodeInventoryOptions => new()
+    {
+        Fields = [ItemFields.DateCreated, ItemFields.ParentId, ItemFields.OriginalTitle],
+        EnableUserData = true,
+    };
+    internal static DtoOptions EpisodeSummaryOptions => new()
+    {
+        Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
+            ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.RemoteTrailers,
+            ItemFields.ProviderIds, ItemFields.ParentId, ItemFields.MediaSources],
+        EnableUserData = true,
+    };
+    internal static DtoOptions HydrateMovieOptions => new()
+    {
+        Fields = [ItemFields.People, ItemFields.MediaSources, ItemFields.RemoteTrailers,
+            ItemFields.ProviderIds, ItemFields.LocalTrailerCount, ItemFields.SpecialFeatureCount],
+        EnableImages = false,
+        EnableUserData = false,
+    };
+    internal static DtoOptions HydrateSeriesOptions => new()
+    {
+        Fields = [ItemFields.People, ItemFields.RemoteTrailers, ItemFields.ProviderIds,
+            ItemFields.LocalTrailerCount, ItemFields.SpecialFeatureCount],
+        EnableImages = false,
+        EnableUserData = false,
+    };
+    internal static DtoOptions HydrateSeasonOptions => new()
+    {
+        Fields = [ItemFields.RemoteTrailers, ItemFields.LocalTrailerCount, ItemFields.SpecialFeatureCount],
+        EnableImages = false,
+        EnableUserData = false,
+    };
+    internal static DtoOptions HydrateEpisodeOptions => new()
+    {
+        Fields = [ItemFields.Overview, ItemFields.MediaSources],
+        EnableImages = false,
+        EnableUserData = false,
+    };
+
+    private readonly IUserManager users;
+    private readonly ILibraryManager library;
+    private readonly IDtoService dto;
+    private readonly ITVSeriesManager tv;
+    private readonly IUserViewManager views;
+    private readonly IUserDataManager userData;
+    private readonly ISimilarItemsManager similarItems;
+    private readonly IPlaylistManager playlists;
+    private readonly ChangeJournal journal;
+    private readonly PushNotificationService push;
+    private readonly VisualHintsService? visualHints;
+    private readonly PlaybackHintsService? playbackHints;
+    private readonly ICompanionEntityAccess entityAccess;
+
+    [ActivatorUtilitiesConstructor]
+    public OpalController(
+        IUserManager users,
+        ILibraryManager library,
+        IDtoService dto,
+        ITVSeriesManager tv,
+        IUserViewManager views,
+        IUserDataManager userData,
+        ISimilarItemsManager similarItems,
+        IPlaylistManager playlists,
+        ChangeJournal journal,
+        PushNotificationService push,
+        VisualHintsService? visualHints = null,
+        PlaybackHintsService? playbackHints = null)
+        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null)
+    {
+    }
+
+    internal OpalController(
+        IUserManager users,
+        ILibraryManager library,
+        IDtoService dto,
+        ITVSeriesManager tv,
+        IUserViewManager views,
+        IUserDataManager userData,
+        ISimilarItemsManager similarItems,
+        IPlaylistManager playlists,
+        ChangeJournal journal,
+        PushNotificationService push,
+        VisualHintsService? visualHints,
+        PlaybackHintsService? playbackHints,
+        ICompanionEntityAccess? entityAccess)
+    {
+        this.users = users;
+        this.library = library;
+        this.dto = dto;
+        this.tv = tv;
+        this.views = views;
+        this.userData = userData;
+        this.similarItems = similarItems;
+        this.playlists = playlists;
+        this.journal = journal;
+        this.push = push;
+        this.visualHints = visualHints;
+        this.playbackHints = playbackHints;
+        this.entityAccess = entityAccess ?? JellyfinCompanionEntityAccess.Instance;
+    }
+
+    internal OpalController(
+        IUserManager users,
+        ILibraryManager library,
+        IDtoService dto,
+        ITVSeriesManager tv,
+        IUserViewManager views,
+        IUserDataManager userData,
+        ISimilarItemsManager similarItems,
+        IPlaylistManager playlists,
+        ChangeJournal journal,
+        PushNotificationService push,
+        ICompanionEntityAccess? entityAccess)
+        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, null, null, entityAccess)
+    {
+    }
+
     // Never accept a user ID from the caller, including administrator/API-key callers.
     private User? CurrentUser => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id) && id != Guid.Empty
         ? users.GetUserById(id) : null;
@@ -46,18 +183,23 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(users.GetUserDto(user).Policy))));
 
     [HttpGet("Capabilities")]
-    public IActionResult Capabilities() => CurrentUser is null ? Unauthorized() : Ok(new
-    {
-        Version = 1,
-        Home = true,
-        Changes = true,
-        Push = true,
-        Reconcile = true,
-        Inventory = true,
-        VisualHints = true,
-    });
-
-    internal static DtoOptions HomeOptions => ListOptions;
+    public IActionResult Capabilities() => CurrentUser is null
+        ? Unauthorized()
+        : Ok(new
+        {
+            Version = 1,
+            Home = true,
+            Changes = true,
+            Push = true,
+            Detail = true,
+            Hydrate = true,
+            Collections = true,
+            Playlists = true,
+            Person = true,
+            Reconcile = true,
+            Inventory = true,
+            VisualHints = true,
+        });
 
     [HttpGet("Home")]
     public async Task<IActionResult> Home([FromQuery] int limit = 24, CancellationToken cancellationToken = default)
@@ -73,6 +215,29 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
             OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], EnableTotalRecordCount = false });
         var next = tv.GetNextUp(new NextUpQuery { User = user, Limit = limit, EnableTotalRecordCount = false,
             EnableResumable = true }, options);
+        var parentSeriesIds = resume.Items.Concat(next.Items)
+            .OfType<Episode>()
+            .Select(ep => ep.SeriesId)
+            .Where(id => id != Guid.Empty)
+            .Distinct()
+            .ToArray();
+        BaseItemDto[] parentSeriesDtos = [];
+        if (parentSeriesIds.Length > 0)
+        {
+            var parentSeries = library.GetItemsResult(new InternalItemsQuery(user)
+            {
+                Recursive = true,
+                ItemIds = parentSeriesIds,
+                IncludeItemTypes = [BaseItemKind.Series],
+                CollapseBoxSetItems = false,
+                DtoOptions = options,
+                EnableTotalRecordCount = false,
+            }).Items.Where(item => entityAccess.IsVisibleStandalone(item, user)).DistinctBy(i => i.Id).ToArray();
+            if (parentSeries.Length > 0)
+            {
+                parentSeriesDtos = dto.GetBaseItemDtos(parentSeries, options, user).ToArray();
+            }
+        }
         List<Tuple<BaseItem, List<BaseItem>>> Latest(BaseItemKind[] kinds, Guid parent) => views.GetLatestItems(new LatestItemsQuery {
             User = user, ParentId = parent, IncludeItemTypes = kinds, Limit = limit, GroupItems = true,
             IsPlayed = user.HidePlayedInLatest ? false : null }, options);
@@ -102,6 +267,7 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
 
         return Ok(new { ContinueWatching = dto.GetBaseItemDtos(resume.Items, options, user),
             NextUp = dto.GetBaseItemDtos(next.Items, options, user),
+            ParentSeries = parentSeriesDtos,
             LatestMovies = Dtos(latestMovieItems),
             LatestShows = Dtos(latestShowItems),
             VisualHints = hints });
@@ -139,6 +305,329 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
     /// Reusable helper for Phase 1's Detail endpoint to attach optional playback startup hints.
     internal Task<PlaybackStartupHintsDto?> GetPlaybackHintsAsync(BaseItem item, CancellationToken cancellationToken = default) =>
         playbackHints is null ? Task.FromResult<PlaybackStartupHintsDto?>(null) : playbackHints.GetHintsAsync(item, cancellationToken);
+
+    [HttpGet("Detail/{id}")]
+    public async Task<IActionResult> Detail(
+        string id,
+        [FromQuery] string? seasonId = null,
+        [FromQuery] bool includeSimilar = false,
+        [FromQuery] int limit = 12,
+        CancellationToken cancellationToken = default)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        if (!Guid.TryParse(id, out var itemId) || itemId == Guid.Empty) return NotFound();
+
+        var requested = library.GetItemById<BaseItem>(itemId, user);
+        if (requested is null) return NotFound();
+
+        BaseItem root;
+        Episode? openedEpisode = null;
+        if (requested is Episode ep && ep.SeriesId != Guid.Empty)
+        {
+            var parentSeries = library.GetItemById<Series>(ep.SeriesId, user);
+            if (parentSeries is null) return NotFound();
+            root = parentSeries;
+            openedEpisode = ep;
+        }
+        else
+        {
+            root = requested;
+        }
+
+        Guid? requestedSeasonGuid = Guid.TryParse(seasonId, out var parsedSeasonId) && parsedSeasonId != Guid.Empty
+            ? parsedSeasonId
+            : null;
+
+        IReadOnlyList<BaseItem> seasons = [];
+        List<Episode> sortedEpisodes = [];
+        SeasonLookup? seasonLookup = null;
+        Episode? actionEpisode = null;
+        Guid? resolvedSeasonId = null;
+        Dictionary<Guid, UserItemData> userDataMap;
+
+        if (root is Series series)
+        {
+            seasons = entityAccess.GetSeasons(series, user, SeasonDetailOptions);
+            var rawEpisodes = entityAccess.GetEpisodes(series, user, EpisodeInventoryOptions, user.DisplayMissingEpisodes);
+            sortedEpisodes = CompanionEpisodeSelector.SortEpisodes(rawEpisodes.OfType<Episode>());
+            seasonLookup = new SeasonLookup(seasons);
+
+            var allEntities = new List<BaseItem>(1 + seasons.Count + sortedEpisodes.Count) { root };
+            allEntities.AddRange(seasons);
+            allEntities.AddRange(sortedEpisodes);
+            userDataMap = GetUserDataMap(allEntities, user);
+
+            actionEpisode = CompanionEpisodeSelector.SelectActionEpisode(sortedEpisodes, userDataMap);
+            if (requestedSeasonGuid is Guid explicitId && seasonLookup.Contains(explicitId))
+            {
+                resolvedSeasonId = explicitId;
+            }
+            else if (openedEpisode is not null && seasonLookup.SeasonIdFor(openedEpisode) is Guid openedSeason)
+            {
+                resolvedSeasonId = openedSeason;
+            }
+            else if (actionEpisode is not null && seasonLookup.SeasonIdFor(actionEpisode) is Guid actionSeason)
+            {
+                resolvedSeasonId = actionSeason;
+            }
+            else if (seasons.Count > 0)
+            {
+                resolvedSeasonId = seasons[0].Id;
+            }
+        }
+        else
+        {
+            userDataMap = GetUserDataMap([root], user);
+        }
+
+        var etag = CompanionDetailSupport.ComputeDetailETag(user, root, resolvedSeasonId, seasons, sortedEpisodes, userDataMap);
+        Response.Headers.ETag = etag;
+        if (CompanionDetailSupport.MatchesIfNoneMatch(Request.Headers.IfNoneMatch, etag))
+        {
+            return StatusCode(304);
+        }
+
+        var fullOptions = FullDetailOptions;
+        var itemDto = dto.GetBaseItemDto(root, fullOptions, user);
+        BaseItemDto[] seasonDtos = [];
+        BaseItemDto[] episodeDtos = [];
+        BaseItemDto? openedEpisodeDto = null;
+
+        if (root is Series && seasonLookup is not null)
+        {
+            var seasonOptions = SeasonDetailOptions;
+            seasonDtos = seasons.Count == 0 ? [] : dto.GetBaseItemDtos(seasons, seasonOptions, user).ToArray();
+
+            var fullBucket = new List<BaseItem>(2);
+            var fullIds = new HashSet<Guid>();
+            if (actionEpisode is not null && fullIds.Add(actionEpisode.Id)) fullBucket.Add(actionEpisode);
+            if (openedEpisode is not null && fullIds.Add(openedEpisode.Id)) fullBucket.Add(openedEpisode);
+
+            var summaryBucket = new List<BaseItem>();
+            var inventoryBucket = new List<BaseItem>();
+            foreach (var episode in sortedEpisodes)
+            {
+                if (fullIds.Contains(episode.Id)) continue;
+                if (resolvedSeasonId is Guid selected && seasonLookup.SeasonIdFor(episode) == selected)
+                {
+                    summaryBucket.Add(episode);
+                }
+                else
+                {
+                    inventoryBucket.Add(episode);
+                }
+            }
+
+            var episodeDtoById = new Dictionary<Guid, BaseItemDto>(sortedEpisodes.Count + 1);
+            if (fullBucket.Count > 0)
+            {
+                foreach (var entry in dto.GetBaseItemDtos(fullBucket, fullOptions, user))
+                {
+                    episodeDtoById[entry.Id] = entry;
+                }
+            }
+            if (summaryBucket.Count > 0)
+            {
+                foreach (var entry in dto.GetBaseItemDtos(summaryBucket, EpisodeSummaryOptions, user))
+                {
+                    episodeDtoById[entry.Id] = entry;
+                }
+            }
+            if (inventoryBucket.Count > 0)
+            {
+                foreach (var entry in dto.GetBaseItemDtos(inventoryBucket, EpisodeInventoryOptions, user))
+                {
+                    episodeDtoById[entry.Id] = entry;
+                }
+            }
+
+            var assembled = new List<BaseItemDto>(sortedEpisodes.Count);
+            foreach (var episode in sortedEpisodes)
+            {
+                if (episodeDtoById.TryGetValue(episode.Id, out var entry))
+                {
+                    assembled.Add(entry);
+                }
+            }
+            episodeDtos = assembled.ToArray();
+
+            if (openedEpisode is not null)
+            {
+                openedEpisodeDto = episodeDtoById.TryGetValue(openedEpisode.Id, out var existingOpened)
+                    ? existingOpened
+                    : dto.GetBaseItemDto(openedEpisode, fullOptions, user);
+            }
+        }
+
+        var localTrailers = new Dictionary<string, BaseItemDto[]>(StringComparer.Ordinal);
+        var specialFeatures = new Dictionary<string, BaseItemDto[]>(StringComparer.Ordinal);
+
+        void AppendClips(BaseItem scopeItem, BaseItemDto scopeDto)
+        {
+            var key = scopeItem.Id.ToString("N");
+            if ((scopeDto.LocalTrailerCount ?? 0) > 0)
+            {
+                var trailers = entityAccess.GetLocalTrailers(scopeItem, user);
+                localTrailers[key] = trailers
+                    .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
+                    .ToArray();
+            }
+            if ((scopeDto.SpecialFeatureCount ?? 0) > 0)
+            {
+                var features = entityAccess.GetSpecialFeatures(scopeItem, user);
+                specialFeatures[key] = features
+                    .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
+                    .ToArray();
+            }
+        }
+
+        AppendClips(root, itemDto);
+        for (var i = 0; i < seasons.Count && i < seasonDtos.Length; i++)
+        {
+            AppendClips(seasons[i], seasonDtos[i]);
+        }
+
+        BaseItemDto[]? similarDtos = null;
+        if (includeSimilar && root is not Episode)
+        {
+            var clampedLimit = Math.Clamp(limit, 1, 24);
+            var listOptions = ListOptions;
+            var similarList = await similarItems.GetSimilarItemsAsync(
+                root,
+                [],
+                user,
+                listOptions,
+                clampedLimit,
+                library.GetLibraryOptions(root),
+                cancellationToken).ConfigureAwait(false);
+            similarDtos = similarList.Count == 0
+                ? []
+                : dto.GetBaseItemDtos(similarList, listOptions, user).ToArray();
+        }
+
+        return Ok(new CompanionDetailResponse
+        {
+            Item = itemDto,
+            OpenedEpisode = openedEpisodeDto,
+            Seasons = seasonDtos,
+            Episodes = episodeDtos,
+            SelectedSeasonId = resolvedSeasonId?.ToString("N"),
+            ActionEpisodeId = actionEpisode?.Id.ToString("N"),
+            Similar = similarDtos,
+            LocalTrailers = localTrailers,
+            SpecialFeatures = specialFeatures,
+        });
+    }
+
+    [HttpPost("Hydrate")]
+    public IActionResult Hydrate([FromBody] HydrateRequest? request)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        if (request?.ItemIds is null || request.ItemIds.Length == 0 || request.ItemIds.Length > MaxHydrateItems)
+        {
+            return BadRequest(new { Error = $"itemIds must contain between 1 and {MaxHydrateItems} IDs." });
+        }
+
+        var requestedIds = new List<Guid>(request.ItemIds.Length);
+        var seen = new HashSet<Guid>();
+        foreach (var rawId in request.ItemIds)
+        {
+            if (!Guid.TryParse(rawId, out var parsed) || parsed == Guid.Empty)
+            {
+                return BadRequest(new { Error = "itemIds must contain valid non-empty GUIDs." });
+            }
+            if (seen.Add(parsed))
+            {
+                requestedIds.Add(parsed);
+            }
+        }
+
+        var visible = library.GetItemsResult(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            ItemIds = requestedIds.ToArray(),
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
+            CollapseBoxSetItems = false,
+            EnableTotalRecordCount = false,
+        }).Items.Where(item => entityAccess.IsVisibleStandalone(item, user)).ToArray();
+
+        var movies = visible.OfType<Movie>().DistinctBy(m => m.Id).ToArray();
+        var seriesList = visible.OfType<Series>().DistinctBy(s => s.Id).ToArray();
+
+        BaseItemDto[] movieDtos = movies.Length == 0
+            ? []
+            : dto.GetBaseItemDtos(movies, HydrateMovieOptions, user).ToArray();
+
+        var showPlans = new List<(Series Series, IReadOnlyList<BaseItem> Seasons, List<Episode> Episodes)>(seriesList.Length);
+        var allSeasons = new List<BaseItem>();
+        var allEpisodes = new List<BaseItem>();
+
+        foreach (var series in seriesList)
+        {
+            var seasons = entityAccess.GetSeasons(series, user, HydrateSeasonOptions);
+            var rawEpisodes = entityAccess.GetEpisodes(series, user, EpisodeInventoryOptions, includeMissing: false);
+            var sortedEpisodes = CompanionEpisodeSelector.SortEpisodes(rawEpisodes.OfType<Episode>());
+            var userDataMap = sortedEpisodes.Count == 0 ? [] : GetUserDataMap(sortedEpisodes, user);
+            var selectedEpisodes = CompanionEpisodeSelector.SelectHydrationEpisodes(sortedEpisodes, userDataMap);
+
+            showPlans.Add((series, seasons, selectedEpisodes));
+            allSeasons.AddRange(seasons);
+            allEpisodes.AddRange(selectedEpisodes);
+        }
+
+        var showDtoById = seriesList.Length == 0
+            ? new Dictionary<Guid, BaseItemDto>()
+            : dto.GetBaseItemDtos(seriesList, HydrateSeriesOptions, user).ToDictionary(entry => entry.Id);
+        var seasonDtoById = allSeasons.Count == 0
+            ? new Dictionary<Guid, BaseItemDto>()
+            : dto.GetBaseItemDtos(allSeasons, HydrateSeasonOptions, user).ToDictionary(entry => entry.Id);
+        var episodeDtoById = allEpisodes.Count == 0
+            ? new Dictionary<Guid, BaseItemDto>()
+            : dto.GetBaseItemDtos(allEpisodes, HydrateEpisodeOptions, user).ToDictionary(entry => entry.Id);
+
+        var showEntries = new List<CompanionHydrateShow>(showPlans.Count);
+        foreach (var plan in showPlans)
+        {
+            if (!showDtoById.TryGetValue(plan.Series.Id, out var showDto)) continue;
+            var seasonsOut = plan.Seasons
+                .Select(s => seasonDtoById.TryGetValue(s.Id, out var entry) ? entry : null)
+                .OfType<BaseItemDto>()
+                .ToArray();
+            var episodesOut = plan.Episodes
+                .Select(e => episodeDtoById.TryGetValue(e.Id, out var entry) ? entry : null)
+                .OfType<BaseItemDto>()
+                .ToArray();
+            showEntries.Add(new CompanionHydrateShow
+            {
+                Item = showDto,
+                Seasons = seasonsOut,
+                Episodes = episodesOut,
+            });
+        }
+
+        return Ok(new CompanionHydrateResponse
+        {
+            Movies = movieDtos,
+            Shows = showEntries.ToArray(),
+        });
+    }
+
+    private Dictionary<Guid, UserItemData> GetUserDataMap(IReadOnlyList<BaseItem> items, User user)
+    {
+        if (items.Count == 0) return [];
+        var batch = userData.GetUserDataBatch(items, user);
+        if (batch is not null) return batch;
+
+        var fallback = new Dictionary<Guid, UserItemData>(items.Count);
+        foreach (var item in items)
+        {
+            var data = userData.GetUserData(user, item);
+            if (data is not null) fallback[item.Id] = data;
+        }
+        return fallback;
+    }
 
     /// The item a Latest row shows: the group's show or season when it holds several additions, otherwise the addition itself.
     internal static BaseItem? Representative(Tuple<BaseItem, List<BaseItem>> group) =>
@@ -180,7 +669,9 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
                 RemovedIds = batch.Ids.Where(id => !visible.Contains(id)).Select(id => id.ToString("N")).ToArray(),
                 DateLastSavedTicksById = items.Count == 0
                     ? null
-                    : items.ToDictionary(i => ReconcileService.FormatId(i.Id), ReconcileService.DateLastSavedTicks) });
+                    : items.ToDictionary(i => ReconcileService.FormatId(i.Id), ReconcileService.DateLastSavedTicks),
+                batch.CollectionsChanged,
+                batch.PlaylistsChanged });
         }
         catch (CursorExpiredException) { return StatusCode(410); }
     }
@@ -320,6 +811,339 @@ public sealed class OpalController(IUserManager users, ILibraryManager library, 
             TotalEpisodes = isFirstPage ? slice.TotalEpisodes : (int?)null,
         });
     }
+
+    [HttpGet("Collections")]
+    public IActionResult Collections()
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var boxes = library.GetUserRootFolder().GetItems(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            IncludeItemTypes = [BaseItemKind.BoxSet],
+            OrderBy = [(ItemSortBy.SortName, SortOrder.Ascending)],
+            EnableTotalRecordCount = false,
+        }).Items;
+
+        var result = new List<CollectionBundleItem>(boxes.Count);
+        var seenBoxes = new HashSet<Guid>();
+        foreach (var item in boxes)
+        {
+            if (item is not BoxSet box || string.IsNullOrEmpty(box.Name) || !seenBoxes.Add(box.Id))
+            {
+                continue;
+            }
+            var children = box.GetChildren(user, true, new InternalItemsQuery(user)
+            {
+                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
+                EnableTotalRecordCount = false,
+            });
+            var seenMembers = new HashSet<Guid>();
+            var memberIds = new List<string>(children.Count);
+            var seriesIds = new List<string>();
+            foreach (var child in children)
+            {
+                if (child is not (Movie or Series) || !seenMembers.Add(child.Id))
+                {
+                    continue;
+                }
+                var childId = FormatId(child.Id);
+                memberIds.Add(childId);
+                if (child is Series)
+                {
+                    seriesIds.Add(childId);
+                }
+            }
+            var primaryImageTag = dto.GetBaseItemDto(box, MinimalOptions, user)?.ImageTags?.GetValueOrDefault(ImageType.Primary);
+            result.Add(new CollectionBundleItem(
+                FormatId(box.Id),
+                box.Name,
+                primaryImageTag,
+                memberIds.ToArray(),
+                seriesIds.ToArray()));
+        }
+
+        return Ok(new { Collections = result });
+    }
+
+    [HttpGet("Playlists")]
+    public IActionResult Playlists()
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var userPlaylists = playlists.GetPlaylists(user.Id)
+            .Where(playlist => IsVideoPlaylist(playlist) && CanReadPlaylist(playlist, user))
+            .ToArray();
+        var normalizedByPlaylist = new List<(Playlist Playlist, NormalizedPlaylist Normalized)>(userPlaylists.Length);
+        var cacheableItems = new Dictionary<Guid, BaseItem>();
+        var referencedSeriesIds = new HashSet<Guid>();
+
+        foreach (var playlist in userPlaylists)
+        {
+            var entries = playlist.GetManageableItems()
+                .Where(entry => entry.Item2.IsVisibleStandalone(user))
+                .Select(entry => (EntryId: entry.Item1.ItemId, Item: entry.Item2));
+            var normalized = NormalizePlaylistEntries(entries);
+            normalizedByPlaylist.Add((playlist, normalized));
+            foreach (var item in normalized.CacheableItems)
+            {
+                cacheableItems.TryAdd(item.Id, item);
+            }
+            foreach (var seriesId in normalized.ReferencedSeriesIds)
+            {
+                referencedSeriesIds.Add(seriesId);
+            }
+        }
+
+        var missingSeriesIds = referencedSeriesIds.Where(id => !cacheableItems.ContainsKey(id)).ToArray();
+        if (missingSeriesIds.Length > 0)
+        {
+            var fetchedSeries = library.GetItemsResult(new InternalItemsQuery(user)
+            {
+                Recursive = true,
+                ItemIds = missingSeriesIds,
+                IncludeItemTypes = [BaseItemKind.Series],
+                CollapseBoxSetItems = false,
+                DtoOptions = ListOptions,
+                EnableTotalRecordCount = false,
+            }).Items;
+            foreach (var series in fetchedSeries)
+            {
+                if (series.IsVisibleStandalone(user))
+                {
+                    cacheableItems.TryAdd(series.Id, series);
+                }
+            }
+        }
+
+        var visibleTitleIds = cacheableItems.Keys.Select(FormatId).ToHashSet(StringComparer.Ordinal);
+        var bundle = new List<PlaylistBundleItem>(normalizedByPlaylist.Count);
+        foreach (var (playlist, normalized) in normalizedByPlaylist)
+        {
+            var itemIds = normalized.ItemIds.Where(visibleTitleIds.Contains).ToArray();
+            var entryIdsByItem = normalized.EntryIdsByItem
+                .Where(kv => visibleTitleIds.Contains(kv.Key))
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+            var primaryImageTag = dto.GetBaseItemDto(playlist, MinimalOptions, user)?.ImageTags?.GetValueOrDefault(ImageType.Primary);
+            bundle.Add(new PlaylistBundleItem(
+                FormatId(playlist.Id),
+                playlist.Name ?? string.Empty,
+                playlist.Overview,
+                playlist.DateCreated == default ? null : playlist.DateCreated,
+                primaryImageTag,
+                itemIds,
+                entryIdsByItem));
+        }
+
+        var itemDtos = cacheableItems.Count == 0
+            ? []
+            : dto.GetBaseItemDtos(cacheableItems.Values.ToArray(), ListOptions, user);
+        return Ok(new { Playlists = bundle, Items = itemDtos });
+    }
+
+    [HttpDelete("Playlists/{playlistId:guid}/Items/{itemId:guid}")]
+    public async Task<IActionResult> RemovePlaylistItem(Guid playlistId, Guid itemId)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var playlist = playlists.GetPlaylistForUser(playlistId, user.Id);
+        if (playlist is null) return NotFound();
+        if (!CanEditPlaylist(playlist, user)) return StatusCode(403);
+
+        var entryIds = MatchingPlaylistEntryIds(
+            playlist.GetManageableItems()
+                .Where(entry => entry.Item2.IsVisibleStandalone(user))
+                .Select(entry => (EntryId: entry.Item1.ItemId, Item: entry.Item2)),
+            itemId);
+        if (entryIds.Length > 0)
+        {
+            await playlists.RemoveItemFromPlaylistAsync(FormatId(playlistId), entryIds).ConfigureAwait(false);
+        }
+        return NoContent();
+    }
+
+    [HttpGet("Person/{id:guid}")]
+    public IActionResult Person(Guid id)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        var person = library.GetItemById(id);
+        if (person is not MediaBrowser.Controller.Entities.Person || !person.IsVisible(user))
+        {
+            return NotFound();
+        }
+
+        var root = library.GetUserRootFolder();
+        var creditOptions = PersonCreditOptions;
+        var titles = root.GetItems(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            PersonIds = [id],
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
+            CollapseBoxSetItems = false,
+            OrderBy = [(ItemSortBy.ProductionYear, SortOrder.Descending), (ItemSortBy.SortName, SortOrder.Descending)],
+            DtoOptions = creditOptions,
+            EnableTotalRecordCount = false,
+        }).Items;
+
+        var episodes = root.GetItems(new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            PersonIds = [id],
+            IncludeItemTypes = [BaseItemKind.Episode],
+            EnableTotalRecordCount = false,
+        }).Items;
+        var episodeCounts = AggregateEpisodeCounts(episodes);
+
+        var titleIds = titles.Select(item => item.Id).ToHashSet();
+        var guestSeriesIds = episodeCounts.Keys.Where(seriesId => !titleIds.Contains(seriesId)).ToArray();
+        IReadOnlyList<BaseItem> guestSeries = guestSeriesIds.Length == 0
+            ? []
+            : library.GetItemsResult(new InternalItemsQuery(user)
+            {
+                Recursive = true,
+                ItemIds = guestSeriesIds,
+                IncludeItemTypes = [BaseItemKind.Series],
+                CollapseBoxSetItems = false,
+                DtoOptions = ListOptions,
+                EnableTotalRecordCount = false,
+            }).Items.Where(item => item.IsVisibleStandalone(user)).ToArray();
+
+        var visibleSeriesIds = titleIds.Concat(guestSeries.Select(item => item.Id)).ToHashSet();
+        return Ok(new
+        {
+            Person = dto.GetBaseItemDto(person, new DtoOptions { EnableUserData = true }, user),
+            Credits = dto.GetBaseItemDtos(titles, creditOptions, user),
+            EpisodeCountsBySeries = episodeCounts
+                .Where(kv => visibleSeriesIds.Contains(kv.Key))
+                .ToDictionary(kv => FormatId(kv.Key), kv => kv.Value),
+            GuestSeries = guestSeries.Count == 0 ? [] : dto.GetBaseItemDtos(guestSeries, ListOptions, user),
+        });
+    }
+
+    internal static string FormatId(Guid id) => id.ToString("N", CultureInfo.InvariantCulture);
+
+    internal static bool IsVideoPlaylist(Playlist playlist) =>
+        playlist.PlaylistMediaType != MediaType.Audio && playlist.MediaType != MediaType.Audio;
+
+    internal static bool CanReadPlaylist(Playlist playlist, User user) =>
+        playlist.IsVisibleStandalone(user)
+        && (playlist.OpenAccess
+            || playlist.OwnerUserId == user.Id
+            || playlist.Shares.Any(share => share.UserId == user.Id));
+
+    internal static bool CanEditPlaylist(Playlist playlist, User user) =>
+        playlist.OwnerUserId == user.Id
+        || playlist.Shares.Any(share => share.UserId == user.Id && share.CanEdit);
+
+    internal static NormalizedPlaylist NormalizePlaylistEntries(IEnumerable<(Guid? EntryId, BaseItem Item)> entries)
+    {
+        var orderedIds = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var entryIdsByItem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var cacheable = new List<BaseItem>();
+        var cachedIds = new HashSet<Guid>();
+        var seriesFromEpisodes = new HashSet<Guid>();
+
+        void Record(string titleId, Guid? entryGuid)
+        {
+            if (seen.Add(titleId))
+            {
+                orderedIds.Add(titleId);
+            }
+            if (entryGuid is { } guid && guid != Guid.Empty)
+            {
+                var entryId = FormatId(guid);
+                if (!entryIdsByItem.TryGetValue(titleId, out var list))
+                {
+                    list = [];
+                    entryIdsByItem[titleId] = list;
+                }
+                if (!list.Contains(entryId, StringComparer.Ordinal))
+                {
+                    list.Add(entryId);
+                }
+            }
+        }
+
+        foreach (var (entryId, item) in entries)
+        {
+            switch (item)
+            {
+                case Movie or Series:
+                    Record(FormatId(item.Id), entryId);
+                    if (cachedIds.Add(item.Id))
+                    {
+                        cacheable.Add(item);
+                    }
+                    break;
+                case Episode episode when episode.SeriesId != Guid.Empty:
+                    Record(FormatId(episode.SeriesId), entryId);
+                    seriesFromEpisodes.Add(episode.SeriesId);
+                    break;
+            }
+        }
+
+        var referencedSeries = seriesFromEpisodes.Where(id => !cachedIds.Contains(id)).ToArray();
+        return new NormalizedPlaylist(
+            orderedIds.ToArray(),
+            entryIdsByItem.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray(), StringComparer.Ordinal),
+            cacheable,
+            referencedSeries);
+    }
+
+    internal static string[] MatchingPlaylistEntryIds(IEnumerable<(Guid? EntryId, BaseItem Item)> entries, Guid targetItemId)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (entryId, item) in entries)
+        {
+            if (entryId is not { } guid || guid == Guid.Empty) continue;
+            var matches = item.Id == targetItemId || (item is Episode ep && ep.SeriesId == targetItemId);
+            if (!matches) continue;
+            var formatted = FormatId(guid);
+            if (seen.Add(formatted))
+            {
+                result.Add(formatted);
+            }
+        }
+        return result.ToArray();
+    }
+
+    internal static Dictionary<Guid, int> AggregateEpisodeCounts(IEnumerable<BaseItem> episodes)
+    {
+        var counts = new Dictionary<Guid, int>();
+        foreach (var item in episodes)
+        {
+            if (item is Episode episode && episode.SeriesId != Guid.Empty)
+            {
+                counts[episode.SeriesId] = counts.GetValueOrDefault(episode.SeriesId) + 1;
+            }
+        }
+        return counts;
+    }
+
+    internal sealed record CollectionBundleItem(
+        string Id,
+        string Name,
+        string? PrimaryImageTag,
+        string[] MemberIds,
+        string[] SeriesIds);
+
+    internal sealed record PlaylistBundleItem(
+        string Id,
+        string Name,
+        string? Overview,
+        DateTime? DateCreated,
+        string? PrimaryImageTag,
+        string[] ItemIds,
+        Dictionary<string, string[]> EntryIdsByItem);
+
+    internal sealed record NormalizedPlaylist(
+        string[] ItemIds,
+        Dictionary<string, string[]> EntryIdsByItem,
+        List<BaseItem> CacheableItems,
+        Guid[] ReferencedSeriesIds);
 
     [HttpPost("Push/Register")]
     public IActionResult RegisterPush([FromBody] PushRegistrationRequest? request)

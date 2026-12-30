@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -485,6 +486,8 @@ public sealed class PushNotificationTests : IDisposable
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
             userData.Object,
+            new Mock<ISimilarItemsManager>().Object,
+            new Mock<IPlaylistManager>().Object,
             journal,
             service);
         controller.ControllerContext = new ControllerContext
