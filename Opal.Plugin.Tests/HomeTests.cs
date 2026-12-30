@@ -101,7 +101,7 @@ public sealed class HomeEndpointTests : IDisposable
 
     public void Dispose() => services.ForEach(service => service.Dispose());
 
-    [Fact] public void LatestShowsAreRequestedPerTvLibraryAndLatestMoviesAcrossLibraries()
+    [Fact] public async Task LatestShowsAreRequestedPerTvLibraryAndLatestMoviesAcrossLibraries()
     {
         var user = new User("viewer", "auth", "reset");
         var tv = new CollectionFolder { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
@@ -127,7 +127,7 @@ public sealed class HomeEndpointTests : IDisposable
             .Callback<LatestItemsQuery, DtoOptions>((query, _) => requests.Add(query))
             .Returns([]);
 
-        var result = Controller(user, users.Object, library.Object, series.Object, views.Object).Home(limit: 12);
+        var result = await Controller(user, users.Object, library.Object, series.Object, views.Object).Home(limit: 12);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(resumeQuery);
@@ -140,7 +140,7 @@ public sealed class HomeEndpointTests : IDisposable
             requests.Where(q => q.IncludeItemTypes.Contains(BaseItemKind.Series)).Select(q => q.ParentId));
     }
 
-    [Fact] public void HomeReturnsDeduplicatedAuthorisedParentSeriesForResumeAndNextUp()
+    [Fact] public async Task HomeReturnsDeduplicatedAuthorisedParentSeriesForResumeAndNextUp()
     {
         var user = new User("viewer", "auth", "reset");
         var showA = new Series { Id = Guid.NewGuid(), Name = "Show A" };
@@ -181,7 +181,7 @@ public sealed class HomeEndpointTests : IDisposable
         var entityAccess = new FakeCompanionEntityAccess();
         entityAccess.HiddenItemIds.Add(blockedShow.Id);
 
-        var result = Assert.IsType<OkObjectResult>(Controller(user, users.Object, library.Object, series.Object, views.Object, dto.Object, entityAccess).Home());
+        var result = Assert.IsType<OkObjectResult>(await Controller(user, users.Object, library.Object, series.Object, views.Object, dto.Object, entityAccess).Home());
         Assert.NotNull(parentQuery);
         Assert.Equal(false, parentQuery.CollapseBoxSetItems);
         Assert.Equal([BaseItemKind.Series], parentQuery.IncludeItemTypes);
