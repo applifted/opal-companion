@@ -5,9 +5,17 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Playlists;
 using Microsoft.Extensions.Hosting;
 
 namespace Opal.Plugin;
+
+public enum ChangeEntryKind
+{
+    Library = 0,
+    Collection = 1,
+    Playlist = 2,
+}
 
 // One bounded journal for the server, not one catalogue per device or user. No media scanning.
 // Restart rotates the epoch because changes while the plugin was stopped cannot be observed.
@@ -24,10 +32,11 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     private long sequence;
     private bool healthy = true;
     private const int Retention = 10000;
-    public record Entry(long Sequence, Guid Item, Guid? User);
+    public record Entry(long Sequence, Guid Item, Guid? User, ChangeEntryKind Kind = ChangeEntryKind.Library);
     public record Position(string Epoch, Guid User, string Policy, long Sequence, long? Upper = null);
     /// `MetadataIds` lists the IDs in `Ids` that had a library event, not only a watch-state change.
-    public record Batch(string Cursor, Guid[] Ids, bool HasMore, Guid[] MetadataIds);
+    public record Batch(string Cursor, Guid[] Ids, bool HasMore, Guid[] MetadataIds,
+        bool CollectionsChanged = false, bool PlaylistsChanged = false);
 
     public ChangeJournal(IApplicationPaths paths, ILibraryManager library, IUserDataManager userData)
     {
@@ -61,30 +70,40 @@ public sealed class ChangeJournal : IHostedService, IDisposable
     private void Changed(object? sender, ItemChangeEventArgs args)
     {
         if (args.Item is null) return;
+        if (args.Item is BoxSet)
+        {
+            Append(args.Item.Id, null, ChangeEntryKind.Collection);
+            return;
+        }
+        if (args.Item is Playlist)
+        {
+            Append(args.Item.Id, null, ChangeEntryKind.Playlist);
+            return;
+        }
         if (ExpiresEpoch(args.Item))
         {
             lock (gate) { epoch = Guid.NewGuid().ToString("N"); }
             return;
         }
-        if (IsLibraryItem(args.Item)) Append(args.Item.Id, null);
+        if (IsLibraryItem(args.Item)) Append(args.Item.Id, null, ChangeEntryKind.Library);
     }
     private void UserChanged(object? sender, UserDataSaveEventArgs args)
     {
         if (args.Item is null || !IsLibraryItem(args.Item)) return;
-        Append(args.Item.Id, args.UserId);
+        Append(args.Item.Id, args.UserId, ChangeEntryKind.Library);
         if (args.Item is Episode episode)
         {
-            if (episode.SeasonId != Guid.Empty) Append(episode.SeasonId, args.UserId);
-            if (episode.SeriesId != Guid.Empty) Append(episode.SeriesId, args.UserId);
+            if (episode.SeasonId != Guid.Empty) Append(episode.SeasonId, args.UserId, ChangeEntryKind.Library);
+            if (episode.SeriesId != Guid.Empty) Append(episode.SeriesId, args.UserId, ChangeEntryKind.Library);
         }
     }
-    private void Append(Guid item, Guid? user)
+    private void Append(Guid item, Guid? user, ChangeEntryKind kind = ChangeEntryKind.Library)
     {
         lock (gate)
         {
             try
             {
-                var entry = new Entry(++sequence, item, user);
+                var entry = new Entry(++sequence, item, user, kind);
                 File.AppendAllText(path, JsonSerializer.Serialize(entry) + "\n");
                 entries.Add(entry);
                 if (entries.Count > Retention + 1000)
@@ -113,9 +132,12 @@ public sealed class ChangeJournal : IHostedService, IDisposable
             var page = entries.Where(e => e.Sequence > position.Sequence && e.Sequence <= upper).Take(Math.Clamp(limit, 1, 200)).ToArray();
             var end = page.LastOrDefault()?.Sequence ?? upper;
             var visible = page.Where(e => e.User is null || e.User == user).ToArray();
+            var libraryEntries = visible.Where(e => e.Kind == ChangeEntryKind.Library).ToArray();
             return new Batch(Encode(new(epoch, user, policy, end, end < upper ? upper : null)),
-                visible.Select(e => e.Item).Distinct().ToArray(), end < upper,
-                visible.Where(e => e.User is null).Select(e => e.Item).Distinct().ToArray());
+                libraryEntries.Select(e => e.Item).Distinct().ToArray(), end < upper,
+                libraryEntries.Where(e => e.User is null).Select(e => e.Item).Distinct().ToArray(),
+                visible.Any(e => e.Kind == ChangeEntryKind.Collection),
+                visible.Any(e => e.Kind == ChangeEntryKind.Playlist));
         }
     }
     private string Encode(Position position)

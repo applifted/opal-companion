@@ -5,6 +5,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Playlists;
 using Moq;
 using Xunit;
 
@@ -114,6 +115,31 @@ public sealed class JournalTests : IDisposable
         var page = journal.Read(user, "policy", cursor, 10);
         Assert.Equal(new[] { movieId }, page.Ids);
         Assert.Equal(new[] { movieId }, page.MetadataIds);
+        Assert.False(page.CollectionsChanged);
+        Assert.False(page.PlaylistsChanged);
+    }
+    [Fact] public void BoxSetAndPlaylistEventsSignalFlagsWithoutExpiringCursorOrPollutingItemIds()
+    {
+        var cursor = journal.Read(user, "policy", null, 10).Cursor;
+        library.Raise(l => l.ItemUpdated += null, library.Object,
+            new ItemChangeEventArgs { Item = new BoxSet { Id = Guid.NewGuid() } });
+        var collectionsPage = journal.Read(user, "policy", cursor, 10);
+        Assert.Empty(collectionsPage.Ids);
+        Assert.Empty(collectionsPage.MetadataIds);
+        Assert.True(collectionsPage.CollectionsChanged);
+        Assert.False(collectionsPage.PlaylistsChanged);
+
+        library.Raise(l => l.ItemUpdated += null, library.Object,
+            new ItemChangeEventArgs { Item = new Playlist { Id = Guid.NewGuid() } });
+        var playlistsPage = journal.Read(user, "policy", collectionsPage.Cursor, 10);
+        Assert.Empty(playlistsPage.Ids);
+        Assert.Empty(playlistsPage.MetadataIds);
+        Assert.False(playlistsPage.CollectionsChanged);
+        Assert.True(playlistsPage.PlaylistsChanged);
+
+        var idlePage = journal.Read(user, "policy", playlistsPage.Cursor, 10);
+        Assert.False(idlePage.CollectionsChanged);
+        Assert.False(idlePage.PlaylistsChanged);
     }
     [Fact] public void BatchUpperBoundExcludesNewEventsUntilNextPoll()
     {
