@@ -304,34 +304,49 @@ public sealed class DetailTests : IDisposable
         var trickplay = new Mock<ITrickplayManager>();
         var hintsService = new PlaybackHintsService(segments.Object, trickplay.Object, library.Object);
 
-        // Movie gets PlaybackHints keyed by its ID, and 304 skips PlaybackHintsService.
+        // Default request (includePlaybackHints=false) skips PlaybackHintsService completely.
+        var cDefault = CreateController(playbackHints: hintsService);
+        var defaultBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await cDefault.Detail(movie.Id.ToString("N"))).Value);
+        Assert.Null(defaultBody.PlaybackHints);
+        Assert.Empty(segments.Invocations);
+        Assert.Empty(trickplay.Invocations);
+
+        // Opt-in includePlaybackHints=true returns PlaybackHints keyed by ID, changes ETag, and skips on 304.
         var cMovie = CreateController(playbackHints: hintsService);
-        var movieBody = Assert.IsType<CompanionDetailResponse>(Assert.IsType<OkObjectResult>(await cMovie.Detail(movie.Id.ToString("N"))).Value);
+        var movieBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await cMovie.Detail(movie.Id.ToString("N"), includePlaybackHints: true)).Value);
         Assert.NotNull(movieBody.PlaybackHints);
         Assert.Single(movieBody.PlaybackHints);
         Assert.True(movieBody.PlaybackHints.ContainsKey(movie.Id.ToString("N")));
+        Assert.NotEqual(cDefault.Response.Headers.ETag.ToString(), cMovie.Response.Headers.ETag.ToString());
 
         segments.Invocations.Clear();
         var c304 = CreateController(ifNoneMatch: cMovie.Response.Headers.ETag.ToString(), playbackHints: hintsService);
-        Assert.Equal(304, Assert.IsType<StatusCodeResult>(await c304.Detail(movie.Id.ToString("N"))).StatusCode);
+        Assert.Equal(
+            304,
+            Assert.IsType<StatusCodeResult>(await c304.Detail(movie.Id.ToString("N"), includePlaybackHints: true)).StatusCode);
         Assert.Empty(segments.Invocations);
 
         // Absent hints leave PlaybackHints null.
         var emptySegments = new Mock<IMediaSegmentManager>();
         var emptyHints = new PlaybackHintsService(emptySegments.Object, trickplay.Object, library.Object);
         var emptyBody = Assert.IsType<CompanionDetailResponse>(
-            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: emptyHints).Detail(movie.Id.ToString("N"))).Value);
+            Assert.IsType<OkObjectResult>(
+                await CreateController(playbackHints: emptyHints).Detail(movie.Id.ToString("N"), includePlaybackHints: true)).Value);
         Assert.Null(emptyBody.PlaybackHints);
 
         // Show opened on action episode deduplicates the target (1 lookup); opened on ep2 fetches both.
         segments.Invocations.Clear();
         var sameBody = Assert.IsType<CompanionDetailResponse>(
-            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: hintsService).Detail(ep1.Id.ToString("N"))).Value);
+            Assert.IsType<OkObjectResult>(
+                await CreateController(playbackHints: hintsService).Detail(ep1.Id.ToString("N"), includePlaybackHints: true)).Value);
         Assert.Equal([ep1.Id.ToString("N")], sameBody.PlaybackHints!.Keys);
         segments.Verify(s => s.GetSegmentsAsync(ep1, It.IsAny<IEnumerable<MediaSegmentType>>(), It.IsAny<LibraryOptions>(), true), Times.Once);
 
         var bothBody = Assert.IsType<CompanionDetailResponse>(
-            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: hintsService).Detail(ep2.Id.ToString("N"))).Value);
+            Assert.IsType<OkObjectResult>(
+                await CreateController(playbackHints: hintsService).Detail(ep2.Id.ToString("N"), includePlaybackHints: true)).Value);
         Assert.Equal(
             new[] { ep1.Id.ToString("N"), ep2.Id.ToString("N") }.Order(),
             bothBody.PlaybackHints!.Keys.Order());
