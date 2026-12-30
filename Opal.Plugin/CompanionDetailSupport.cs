@@ -321,7 +321,8 @@ internal static class CompanionDetailSupport
         Guid? resolvedSeasonId,
         IReadOnlyList<BaseItem> seasons,
         IReadOnlyList<Episode> sortedEpisodes,
-        IReadOnlyDictionary<Guid, UserItemData> userDataMap)
+        IReadOnlyDictionary<Guid, UserItemData> userDataMap,
+        bool includePlaybackHints = false)
     {
         var sb = new StringBuilder(256);
         sb.Append("v1|")
@@ -331,6 +332,10 @@ internal static class CompanionDetailSupport
             .Append(resolvedSeasonId?.ToString("N") ?? string.Empty).Append('|')
             .Append(root.DateLastSaved.Ticks).Append('|');
         AppendUserData(sb, root.Id, userDataMap);
+        if (includePlaybackHints)
+        {
+            sb.Append("|PH:1");
+        }
 
         foreach (var season in seasons)
         {

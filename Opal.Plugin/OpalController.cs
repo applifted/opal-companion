@@ -362,6 +362,7 @@ public sealed class OpalController : ControllerBase
         [FromQuery] string? seasonId = null,
         [FromQuery] bool includeSimilar = false,
         [FromQuery] int limit = 12,
+        [FromQuery] bool includePlaybackHints = false,
         CancellationToken cancellationToken = default)
     {
         var user = CurrentUser;
@@ -431,7 +432,8 @@ public sealed class OpalController : ControllerBase
             userDataMap = GetUserDataMap([root], user);
         }
 
-        var etag = CompanionDetailSupport.ComputeDetailETag(user, root, resolvedSeasonId, seasons, sortedEpisodes, userDataMap);
+        var etag = CompanionDetailSupport.ComputeDetailETag(
+            user, root, resolvedSeasonId, seasons, sortedEpisodes, userDataMap, includePlaybackHints);
         Response.Headers.ETag = etag;
         if (CompanionDetailSupport.MatchesIfNoneMatch(Request.Headers.IfNoneMatch, etag))
         {
@@ -557,7 +559,7 @@ public sealed class OpalController : ControllerBase
         }
 
         Dictionary<string, PlaybackStartupHintsDto>? playbackHintsById = null;
-        if (playbackHints is not null)
+        if (includePlaybackHints && playbackHints is not null)
         {
             IEnumerable<BaseItem> hintTargets = root is Series
                 ? new BaseItem?[] { actionEpisode, openedEpisode }.OfType<BaseItem>().DistinctBy(i => i.Id)
