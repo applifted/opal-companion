@@ -40,6 +40,8 @@ public sealed class AuthenticationTests
             new Mock<IDtoService>().Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
+            userData.Object,
+            new Mock<ISimilarItemsManager>(MockBehavior.Strict).Object,
             journal,
             push);
         controller.ControllerContext = new ControllerContext
@@ -54,6 +56,8 @@ public sealed class AuthenticationTests
         Assert.IsType<UnauthorizedResult>(controller.Capabilities());
         Assert.IsType<UnauthorizedResult>(controller.Home());
         Assert.IsType<UnauthorizedResult>(controller.Changes());
+        Assert.IsType<UnauthorizedResult>(await controller.Detail(Guid.NewGuid().ToString("N")));
+        Assert.IsType<UnauthorizedResult>(controller.Hydrate(new HydrateRequest { ItemIds = [Guid.NewGuid().ToString("N")] }));
         Assert.IsType<UnauthorizedResult>(controller.RegisterPush(new PushRegistrationRequest()));
         Assert.IsType<UnauthorizedResult>(controller.UnregisterPush("device-1"));
         Assert.IsType<UnauthorizedResult>(await controller.TestPush());
