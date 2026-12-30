@@ -26,5 +26,6 @@ public sealed class Services : IPluginServiceRegistrator
         services.AddSingleton<IHostedService>(p => p.GetRequiredService<PushNotificationService>());
         services.AddSingleton<VisualHintsService>();
         services.AddSingleton<PlaybackHintsService>();
+        services.AddSingleton<InventoryIndexCache>();
     }
 }

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
@@ -66,6 +67,8 @@ public sealed class CompanionDetailResponse
     public BaseItemDto[]? Similar { get; set; }
     public Dictionary<string, BaseItemDto[]> LocalTrailers { get; set; } = [];
     public Dictionary<string, BaseItemDto[]> SpecialFeatures { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, PlaybackStartupHintsDto>? PlaybackHints { get; set; }
 }
 
 public sealed class CompanionHydrateShow

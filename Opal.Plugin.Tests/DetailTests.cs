@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
@@ -8,11 +9,14 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Trickplay;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaSegments;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -88,7 +92,7 @@ public sealed class DetailTests : IDisposable
         };
     }
 
-    private OpalController CreateController(string? ifNoneMatch = null)
+    private OpalController CreateController(string? ifNoneMatch = null, PlaybackHintsService? playbackHints = null)
     {
         var paths = new Mock<IApplicationPaths>();
         paths.SetupGet(p => p.DataPath).Returns(Path.GetTempPath());
@@ -110,7 +114,8 @@ public sealed class DetailTests : IDisposable
             users.Object, library.Object, dto.Object,
             new Mock<ITVSeriesManager>().Object,
             new Mock<IUserViewManager>().Object,
-            userData.Object, similarItems.Object, new Mock<IPlaylistManager>().Object, journal, push, entityAccess)
+            userData.Object, similarItems.Object, new Mock<IPlaylistManager>().Object, journal, push,
+            visualHints: null, playbackHints: playbackHints, entityAccess: entityAccess)
         {
             ControllerContext = new ControllerContext { HttpContext = httpContext },
         };
@@ -274,6 +279,62 @@ public sealed class DetailTests : IDisposable
         var cUser = CreateController(ifNoneMatch: etag2);
         Assert.IsType<OkObjectResult>(await cUser.Detail(show.Id.ToString("N")));
         Assert.NotEqual(etag2, cUser.Response.Headers.ETag.ToString());
+    }
+
+    [Fact]
+    public async Task DetailIncludesPlaybackHintsForMovieAndDeduplicatedShowEpisodesAndSkipsOn304()
+    {
+        var movie = new Movie { Id = Guid.NewGuid(), Name = "Saltmarsh", DateLastSaved = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc) };
+        var show = new Series { Id = Guid.NewGuid(), Name = "Coastline" };
+        var season = new Season { Id = Guid.NewGuid(), SeriesId = show.Id, IndexNumber = 1 };
+        var ep1 = new Episode { Id = Guid.NewGuid(), SeriesId = show.Id, SeasonId = season.Id, ParentIndexNumber = 1, IndexNumber = 1, Path = "/media/s1e1.mkv" };
+        var ep2 = new Episode { Id = Guid.NewGuid(), SeriesId = show.Id, SeasonId = season.Id, ParentIndexNumber = 1, IndexNumber = 2, Path = "/media/s1e2.mkv" };
+        library.Setup(l => l.GetItemById<BaseItem>(movie.Id, user)).Returns(movie);
+        library.Setup(l => l.GetItemById<BaseItem>(ep1.Id, user)).Returns(ep1);
+        library.Setup(l => l.GetItemById<BaseItem>(ep2.Id, user)).Returns(ep2);
+        library.Setup(l => l.GetItemById<Series>(show.Id, user)).Returns(show);
+        entityAccess.SeasonsBySeries[show.Id] = [season];
+        entityAccess.EpisodesBySeries[show.Id] = [ep1, ep2];
+
+        var segments = new Mock<IMediaSegmentManager>();
+        segments.Setup(s => s.IsTypeSupported(It.IsAny<BaseItem>())).Returns(true);
+        segments.Setup(s => s.GetSegmentsAsync(It.IsAny<BaseItem>(), It.IsAny<IEnumerable<MediaSegmentType>>(), It.IsAny<LibraryOptions>(), true))
+            .ReturnsAsync((BaseItem item, IEnumerable<MediaSegmentType> _, LibraryOptions _, bool _) =>
+                [new MediaSegmentDto { Id = Guid.NewGuid(), ItemId = item.Id, Type = MediaSegmentType.Intro, StartTicks = 10, EndTicks = 20 }]);
+        var trickplay = new Mock<ITrickplayManager>();
+        var hintsService = new PlaybackHintsService(segments.Object, trickplay.Object, library.Object);
+
+        // Movie gets PlaybackHints keyed by its ID, and 304 skips PlaybackHintsService.
+        var cMovie = CreateController(playbackHints: hintsService);
+        var movieBody = Assert.IsType<CompanionDetailResponse>(Assert.IsType<OkObjectResult>(await cMovie.Detail(movie.Id.ToString("N"))).Value);
+        Assert.NotNull(movieBody.PlaybackHints);
+        Assert.Single(movieBody.PlaybackHints);
+        Assert.True(movieBody.PlaybackHints.ContainsKey(movie.Id.ToString("N")));
+
+        segments.Invocations.Clear();
+        var c304 = CreateController(ifNoneMatch: cMovie.Response.Headers.ETag.ToString(), playbackHints: hintsService);
+        Assert.Equal(304, Assert.IsType<StatusCodeResult>(await c304.Detail(movie.Id.ToString("N"))).StatusCode);
+        Assert.Empty(segments.Invocations);
+
+        // Absent hints leave PlaybackHints null.
+        var emptySegments = new Mock<IMediaSegmentManager>();
+        var emptyHints = new PlaybackHintsService(emptySegments.Object, trickplay.Object, library.Object);
+        var emptyBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: emptyHints).Detail(movie.Id.ToString("N"))).Value);
+        Assert.Null(emptyBody.PlaybackHints);
+
+        // Show opened on action episode deduplicates the target (1 lookup); opened on ep2 fetches both.
+        segments.Invocations.Clear();
+        var sameBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: hintsService).Detail(ep1.Id.ToString("N"))).Value);
+        Assert.Equal([ep1.Id.ToString("N")], sameBody.PlaybackHints!.Keys);
+        segments.Verify(s => s.GetSegmentsAsync(ep1, It.IsAny<IEnumerable<MediaSegmentType>>(), It.IsAny<LibraryOptions>(), true), Times.Once);
+
+        var bothBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await CreateController(playbackHints: hintsService).Detail(ep2.Id.ToString("N"))).Value);
+        Assert.Equal(
+            new[] { ep1.Id.ToString("N"), ep2.Id.ToString("N") }.Order(),
+            bothBody.PlaybackHints!.Keys.Order());
     }
 
     [Fact]

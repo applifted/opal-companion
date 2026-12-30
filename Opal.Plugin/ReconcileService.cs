@@ -48,6 +48,8 @@ public static class ReconcileService
             ItemFields.OriginalTitle,
             ItemFields.RemoteTrailers,
             ItemFields.ProviderIds,
+            ItemFields.LocalTrailerCount,
+            ItemFields.SpecialFeatureCount,
         ],
         EnableUserData = true,
         EnableImages = true,
@@ -56,10 +58,16 @@ public static class ReconcileService
 
     private static readonly DtoOptions SeasonDtoOptions = new()
     {
-        Fields = [ItemFields.DateCreated, ItemFields.OriginalTitle, ItemFields.RemoteTrailers],
+        Fields =
+        [
+            ItemFields.DateCreated,
+            ItemFields.OriginalTitle,
+            ItemFields.RemoteTrailers,
+            ItemFields.LocalTrailerCount,
+            ItemFields.SpecialFeatureCount,
+        ],
         EnableUserData = true,
         EnableImages = true,
-        ImageTypes = [ImageType.Primary, ImageType.Thumb],
     };
 
     private static readonly DtoOptions EpisodeDtoOptions = new()
@@ -67,7 +75,6 @@ public static class ReconcileService
         Fields = [ItemFields.DateCreated, ItemFields.OriginalTitle],
         EnableUserData = true,
         EnableImages = true,
-        ImageTypes = [ImageType.Primary],
     };
 
     public static string FormatId(Guid id) => id.ToString("N", CultureInfo.InvariantCulture);
@@ -303,56 +310,6 @@ public static class ReconcileService
         _ => null,
     };
 
-    /// Keyset-orders items by `(KindOrder, canonical lowercase Id)` and slices strictly after `(afterKind, afterId)`.
-    public static KeysetSlice SliceByKeyset(
-        IEnumerable<BaseItem> items,
-        BaseItemKind? afterKind,
-        string? afterId,
-        int limit)
-    {
-        var normalizedAfterId = afterId?.Replace("-", string.Empty, StringComparison.Ordinal).ToLowerInvariant();
-        var ordered = items
-            .Select(item => (Item: item, Kind: ItemKindOf(item), Id: FormatId(item.Id)))
-            .Where(entry => entry.Kind is not null)
-            .Select(entry => (entry.Item, Kind: entry.Kind!.Value, Order: KindOrder(entry.Kind.Value), entry.Id))
-            .OrderBy(entry => entry.Order)
-            .ThenBy(entry => entry.Id, StringComparer.Ordinal)
-            .DistinctBy(entry => entry.Id, StringComparer.Ordinal)
-            .ToArray();
-
-        var totalTitles = ordered.Count(entry => entry.Kind is BaseItemKind.Movie or BaseItemKind.Series);
-        var totalEpisodes = ordered.Count(entry => entry.Kind == BaseItemKind.Episode);
-
-        IEnumerable<(BaseItem Item, BaseItemKind Kind, int Order, string Id)> filtered = ordered;
-        if (afterKind is { } ak && !string.IsNullOrEmpty(normalizedAfterId))
-        {
-            var afterOrder = KindOrder(ak);
-            filtered = ordered.Where(entry =>
-                entry.Order > afterOrder
-                || (entry.Order == afterOrder && string.CompareOrdinal(entry.Id, normalizedAfterId) > 0));
-        }
-
-        var taken = filtered.Take(limit + 1).ToArray();
-        var hasMore = taken.Length > limit;
-        var pageEntries = hasMore ? taken[..limit] : taken;
-        string? nextKind = null;
-        string? nextId = null;
-        if (hasMore && pageEntries.Length > 0)
-        {
-            var last = pageEntries[^1];
-            nextKind = KindName(last.Kind);
-            nextId = last.Id;
-        }
-
-        return new KeysetSlice(
-            pageEntries.Select(e => e.Item).ToArray(),
-            hasMore,
-            nextKind,
-            nextId,
-            totalTitles,
-            totalEpisodes);
-    }
-
     /// Converts Jellyfin items into Opal's compact inventory shape, stripping unused fields (especially for episodes).
     public static CompactInventoryItemDto[] ToCompactDtos(
         IReadOnlyList<BaseItem> items,
@@ -412,6 +369,12 @@ public static class ReconcileService
         var kind = ItemKindOf(item) ?? full.Type;
         var kindName = KindName(kind) ?? full.Type.ToString();
         var savedTicks = DateLastSavedTicks(item);
+        var lastPlayed = full.UserData?.LastPlayedDate;
+        if (lastPlayed is { } lp && lp != default)
+        {
+            var utc = lp.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(lp, DateTimeKind.Utc) : lp.ToUniversalTime();
+            lastPlayed = new DateTime(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMillisecond), DateTimeKind.Utc);
+        }
         var userData = full.UserData is null
             ? null
             : new CompactUserDataDto(
@@ -420,15 +383,10 @@ public static class ReconcileService
                 full.UserData.Played,
                 full.UserData.IsFavorite,
                 full.UserData.UnplayedItemCount,
-                full.UserData.LastPlayedDate);
+                lastPlayed);
 
         if (kind == BaseItemKind.Episode)
         {
-            Dictionary<string, string>? epTags = null;
-            if (full.ImageTags is not null && full.ImageTags.TryGetValue(ImageType.Primary, out var epPrimary) && !string.IsNullOrEmpty(epPrimary))
-            {
-                epTags = new Dictionary<string, string>(1) { ["Primary"] = epPrimary };
-            }
             return new CompactInventoryItemDto
             {
                 Id = FormatId(item.Id),
@@ -439,13 +397,21 @@ public static class ReconcileService
                 DateCreated = full.DateCreated,
                 CommunityRating = full.CommunityRating,
                 RunTimeTicks = full.RunTimeTicks,
-                SeriesId = full.SeriesId is { } sid && sid != Guid.Empty ? FormatId(sid) : null,
+                SeriesId = FormatOptionalId(full.SeriesId),
                 SeriesName = full.SeriesName,
-                SeasonId = full.SeasonId is { } snid && snid != Guid.Empty ? FormatId(snid) : null,
+                SeasonId = FormatOptionalId(full.SeasonId),
                 ParentIndexNumber = full.ParentIndexNumber,
                 IndexNumber = full.IndexNumber,
                 LocationType = full.LocationType?.ToString(),
-                ImageTags = epTags,
+                ImageTags = FilterImageTags(full.ImageTags, ImageType.Primary),
+                ParentBackdropItemId = FormatOptionalId(full.ParentBackdropItemId),
+                ParentBackdropImageTags = FirstTag(full.ParentBackdropImageTags),
+                SeriesPrimaryImageTag = full.SeriesPrimaryImageTag,
+                ParentThumbItemId = FormatOptionalId(full.ParentThumbItemId),
+                ParentThumbImageTag = full.ParentThumbImageTag,
+                SeriesThumbImageTag = full.SeriesThumbImageTag,
+                ParentLogoItemId = FormatOptionalId(full.ParentLogoItemId),
+                ParentLogoImageTag = full.ParentLogoImageTag,
                 UserData = userData,
                 DateLastSavedTicks = savedTicks,
             };
@@ -453,7 +419,6 @@ public static class ReconcileService
 
         if (kind == BaseItemKind.Season)
         {
-            var seasonTags = FilterImageTags(full.ImageTags, ImageType.Primary, ImageType.Thumb);
             return new CompactInventoryItemDto
             {
                 Id = FormatId(item.Id),
@@ -461,19 +426,27 @@ public static class ReconcileService
                 Type = kindName,
                 OriginalTitle = full.OriginalTitle,
                 DateCreated = full.DateCreated,
-                SeriesId = full.SeriesId is { } sid && sid != Guid.Empty ? FormatId(sid) : null,
+                SeriesId = FormatOptionalId(full.SeriesId),
                 SeriesName = full.SeriesName,
                 IndexNumber = full.IndexNumber,
-                ImageTags = seasonTags,
-                RemoteTrailers = full.RemoteTrailers is { Count: > 0 } ? full.RemoteTrailers : null,
+                ImageTags = FilterImageTags(full.ImageTags, ImageType.Primary, ImageType.Thumb),
+                ParentBackdropItemId = FormatOptionalId(full.ParentBackdropItemId),
+                ParentBackdropImageTags = FirstTag(full.ParentBackdropImageTags),
+                SeriesPrimaryImageTag = full.SeriesPrimaryImageTag,
+                ParentThumbItemId = FormatOptionalId(full.ParentThumbItemId),
+                ParentThumbImageTag = full.ParentThumbImageTag,
+                SeriesThumbImageTag = full.SeriesThumbImageTag,
+                ParentLogoItemId = FormatOptionalId(full.ParentLogoItemId),
+                ParentLogoImageTag = full.ParentLogoImageTag,
+                RemoteTrailers = full.RemoteTrailers ?? [],
+                LocalTrailerCount = full.LocalTrailerCount,
+                SpecialFeatureCount = full.SpecialFeatureCount,
                 UserData = userData,
                 DateLastSavedTicks = savedTicks,
             };
         }
 
-        // Movie or Series: keep all fields needed for browse, search, genres, discovery, cards, trailers, and IMDb.
-        var titleTags = FilterImageTags(full.ImageTags, ImageType.Primary, ImageType.Thumb, ImageType.Logo);
-        string[]? backdropTags = full.BackdropImageTags is { Length: > 0 } ? [full.BackdropImageTags[0]] : null;
+        // Movie or Series: emit empty collections so thin sync clears removed fields on the client.
         return new CompactInventoryItemDto
         {
             Id = FormatId(item.Id),
@@ -487,31 +460,38 @@ public static class ReconcileService
             OfficialRating = full.OfficialRating,
             CommunityRating = full.CommunityRating,
             CriticRating = full.CriticRating,
-            Genres = full.Genres is { Length: > 0 } ? full.Genres : null,
-            Studios = full.Studios is { Length: > 0 } ? full.Studios : null,
+            Genres = full.Genres ?? [],
+            Studios = full.Studios ?? [],
             RunTimeTicks = full.RunTimeTicks,
             ChildCount = full.ChildCount,
             Status = full.Status,
-            ImageTags = titleTags,
-            BackdropImageTags = backdropTags,
-            ProviderIds = full.ProviderIds is { Count: > 0 } ? full.ProviderIds : null,
-            RemoteTrailers = full.RemoteTrailers is { Count: > 0 } ? full.RemoteTrailers : null,
+            ImageTags = FilterImageTags(full.ImageTags, ImageType.Primary, ImageType.Thumb, ImageType.Logo),
+            BackdropImageTags = FirstTag(full.BackdropImageTags) ?? [],
+            ProviderIds = full.ProviderIds ?? [],
+            RemoteTrailers = full.RemoteTrailers ?? [],
+            LocalTrailerCount = full.LocalTrailerCount,
+            SpecialFeatureCount = full.SpecialFeatureCount,
             UserData = userData,
             DateLastSavedTicks = savedTicks,
         };
     }
 
-    private static Dictionary<string, string>? FilterImageTags(
+    private static string? FormatOptionalId(Guid? id) =>
+        id is { } g && g != Guid.Empty ? FormatId(g) : null;
+
+    private static string[]? FirstTag(string[]? tags) =>
+        tags is { Length: > 0 } ? [tags[0]] : null;
+
+    private static Dictionary<string, string> FilterImageTags(
         Dictionary<ImageType, string>? source,
         params ImageType[] allowed)
     {
-        if (source is null || source.Count == 0) return null;
-        Dictionary<string, string>? result = null;
+        var result = new Dictionary<string, string>(allowed.Length);
+        if (source is null || source.Count == 0) return result;
         foreach (var type in allowed)
         {
             if (source.TryGetValue(type, out var tag) && !string.IsNullOrEmpty(tag))
             {
-                result ??= new Dictionary<string, string>(allowed.Length);
                 result[type.ToString()] = tag;
             }
         }
@@ -519,17 +499,119 @@ public static class ReconcileService
     }
 }
 
+/// Bounded, policy-scoped, short-TTL LRU cache storing only lightweight sorted `(Id, Guid)` slices per kind.
+public sealed class InventoryIndexCache(int maxEntries = InventoryIndexCache.DefaultMaxEntries, TimeSpan? ttl = null)
+{
+    public const int DefaultMaxEntries = 16;
+    public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(2);
+
+    private readonly int maxEntries = Math.Max(1, maxEntries);
+    private readonly TimeSpan ttl = ttl ?? DefaultTtl;
+    private readonly object gate = new();
+    private readonly Dictionary<CacheKey, LinkedListNode<CacheEntry>> map = [];
+    private readonly LinkedList<CacheEntry> lru = new();
+
+    private readonly record struct CacheKey(Guid UserId, string PolicyHash, BaseItemKind Kind);
+    private sealed record CacheEntry(CacheKey Key, (string Id, Guid Guid)[] Items, DateTime ExpiresAtUtc);
+
+    public bool TryGet(Guid userId, string policyHash, BaseItemKind kind, out (string Id, Guid Guid)[] items)
+    {
+        var key = new CacheKey(userId, policyHash, kind);
+        lock (gate)
+        {
+            if (map.TryGetValue(key, out var node))
+            {
+                if (DateTime.UtcNow <= node.Value.ExpiresAtUtc)
+                {
+                    lru.Remove(node);
+                    lru.AddFirst(node);
+                    items = node.Value.Items;
+                    return true;
+                }
+                map.Remove(key);
+                lru.Remove(node);
+            }
+        }
+        items = [];
+        return false;
+    }
+
+    public void Set(Guid userId, string policyHash, BaseItemKind kind, (string Id, Guid Guid)[] items)
+    {
+        var key = new CacheKey(userId, policyHash, kind);
+        var entry = new CacheEntry(key, items, DateTime.UtcNow + ttl);
+        lock (gate)
+        {
+            if (map.TryGetValue(key, out var existing))
+            {
+                lru.Remove(existing);
+                existing.Value = entry;
+                lru.AddFirst(existing);
+                return;
+            }
+            var node = lru.AddFirst(entry);
+            map[key] = node;
+            while (lru.Count > maxEntries && lru.Last is { } oldest)
+            {
+                map.Remove(oldest.Value.Key);
+                lru.RemoveLast();
+            }
+        }
+    }
+
+    public void Remove(Guid userId, string policyHash, BaseItemKind kind)
+    {
+        var key = new CacheKey(userId, policyHash, kind);
+        lock (gate)
+        {
+            if (map.Remove(key, out var node))
+            {
+                lru.Remove(node);
+            }
+        }
+    }
+
+    public void InvalidateUser(Guid userId)
+    {
+        lock (gate)
+        {
+            var node = lru.First;
+            while (node is not null)
+            {
+                var next = node.Next;
+                if (node.Value.Key.UserId == userId)
+                {
+                    map.Remove(node.Value.Key);
+                    lru.Remove(node);
+                }
+                node = next;
+            }
+        }
+    }
+
+    public static int FindFirstAfter<T>(T[] sorted, Func<T, string> idSelector, string? normalizedAfterId)
+    {
+        if (string.IsNullOrEmpty(normalizedAfterId)) return 0;
+        int lo = 0, hi = sorted.Length;
+        while (lo < hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (string.CompareOrdinal(idSelector(sorted[mid]), normalizedAfterId) <= 0)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+}
+
 public sealed record ReconcileItemDigest(string Id, long DateLastSavedTicks, string UserDataHash);
 
 public sealed record ReconcileBucketDto(string Key, int Count, string Hash);
-
-public sealed record KeysetSlice(
-    BaseItem[] Items,
-    bool HasMore,
-    string? NextAfterKind,
-    string? NextAfterId,
-    int TotalTitles,
-    int TotalEpisodes);
 
 public sealed record CompactUserDataDto(
     long PlaybackPositionTicks,
@@ -565,8 +647,18 @@ public sealed class CompactInventoryItemDto
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LocationType { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? ImageTags { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? BackdropImageTags { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParentBackdropItemId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? ParentBackdropImageTags { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SeriesPrimaryImageTag { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParentThumbItemId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParentThumbImageTag { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SeriesThumbImageTag { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParentLogoItemId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParentLogoImageTag { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? ProviderIds { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyCollection<MediaUrl>? RemoteTrailers { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? LocalTrailerCount { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? SpecialFeatureCount { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public CompactUserDataDto? UserData { get; init; }
     public long DateLastSavedTicks { get; init; }
 }

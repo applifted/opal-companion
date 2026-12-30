@@ -33,6 +33,7 @@ public sealed class VisualHintsService
     private readonly string cacheFilePath;
     private readonly int maxEntries;
     private readonly object gate = new();
+    private readonly object persistGate = new();
     private readonly Dictionary<string, LinkedListNode<CacheEntry>> map = new(StringComparer.Ordinal);
     private readonly LinkedList<CacheEntry> lru = new();
     private bool loaded;
@@ -88,9 +89,20 @@ public sealed class VisualHintsService
                     else if (remainingBudget > 0 && !cancellationToken.IsCancellationRequested)
                     {
                         remainingBudget--;
-                        logoTrim = await ComputeLogoTrimAsync(item, logoInfo, cancellationToken).ConfigureAwait(false);
-                        PutCached(new CacheEntry(key, logoTrim, null));
-                        computedAny = true;
+                        try
+                        {
+                            var img = await DecodeViaProcessorAsync(item, logoInfo, maxWidth: 256, cancellationToken).ConfigureAwait(false);
+                            if (img is { } decoded)
+                            {
+                                logoTrim = ComputeLogoTrim(decoded.Width, decoded.Height, decoded.Rgba);
+                                PutCached(new CacheEntry(key, logoTrim, null));
+                                computedAny = true;
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -111,9 +123,20 @@ public sealed class VisualHintsService
                     else if (remainingBudget > 0 && !cancellationToken.IsCancellationRequested)
                     {
                         remainingBudget--;
-                        heroColour = await ComputeHeroEdgeColourAsync(item, backdropInfo, cancellationToken).ConfigureAwait(false);
-                        PutCached(new CacheEntry(key, null, heroColour));
-                        computedAny = true;
+                        try
+                        {
+                            var img = await DecodeViaProcessorAsync(item, backdropInfo, maxWidth: 128, cancellationToken).ConfigureAwait(false);
+                            if (img is { } decoded)
+                            {
+                                heroColour = ComputeHeroEdgeColour(decoded.Width, decoded.Height, decoded.Rgba);
+                                PutCached(new CacheEntry(key, null, heroColour));
+                                computedAny = true;
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -149,30 +172,13 @@ public sealed class VisualHintsService
         }
     }
 
-    private async Task<LogoTrimHintDto?> ComputeLogoTrimAsync(
-        BaseItem item,
-        ItemImageInfo info,
-        CancellationToken cancellationToken)
-    {
-        var decoded = await DecodeViaProcessorAsync(item, info, maxWidth: 256, cancellationToken).ConfigureAwait(false);
-        return decoded is { } img ? ComputeLogoTrim(img.Width, img.Height, img.Rgba) : null;
-    }
-
-    private async Task<HeroEdgeColourHintDto?> ComputeHeroEdgeColourAsync(
-        BaseItem item,
-        ItemImageInfo info,
-        CancellationToken cancellationToken)
-    {
-        var decoded = await DecodeViaProcessorAsync(item, info, maxWidth: 128, cancellationToken).ConfigureAwait(false);
-        return decoded is { } img ? ComputeHeroEdgeColour(img.Width, img.Height, img.Rgba) : null;
-    }
-
     private async Task<(int Width, int Height, byte[] Rgba)?> DecodeViaProcessorAsync(
         BaseItem item,
         ItemImageInfo info,
         int maxWidth,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             string? path = null;
@@ -187,6 +193,10 @@ public sealed class VisualHintsService
                     SupportedOutputFormats = [ImageFormat.Png],
                 }).ConfigureAwait(false);
                 path = processed.Item1;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
@@ -207,6 +217,10 @@ public sealed class VisualHintsService
                 return null;
             }
             return (width, height, rgba);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -430,27 +444,39 @@ public sealed class VisualHintsService
 
     private void TryPersist()
     {
-        CacheEntry[] snapshot;
-        lock (gate)
+        lock (persistGate)
         {
-            if (pendingWrites == 0) return;
-            snapshot = lru.ToArray();
-            pendingWrites = 0;
-        }
-        try
-        {
-            var dir = Path.GetDirectoryName(cacheFilePath);
-            if (!string.IsNullOrEmpty(dir))
+            CacheEntry[] snapshot;
+            lock (gate)
             {
-                Directory.CreateDirectory(dir);
+                if (pendingWrites == 0) return;
+                snapshot = lru.ToArray();
+                pendingWrites = 0;
             }
-            var temp = cacheFilePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(snapshot));
-            File.Move(temp, cacheFilePath, overwrite: true);
-        }
-        catch
-        {
-            // Cache persistence is best-effort and must never fail API requests.
+            string? temp = null;
+            try
+            {
+                var dir = Path.GetDirectoryName(cacheFilePath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                temp = $"{cacheFilePath}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(snapshot));
+                File.Move(temp, cacheFilePath, overwrite: true);
+                temp = null;
+            }
+            catch
+            {
+                // Cache persistence is best-effort and must never fail API requests.
+            }
+            finally
+            {
+                if (temp is not null)
+                {
+                    try { File.Delete(temp); } catch { }
+                }
+            }
         }
     }
 }

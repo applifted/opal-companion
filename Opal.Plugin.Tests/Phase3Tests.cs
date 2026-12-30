@@ -256,6 +256,166 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
     }
 
     [Fact]
+    public void CompactProjectionIncludesParentArtworkCountsEmptyCollectionsAndTruncatesLastPlayedDate()
+    {
+        var seriesId = Guid.Parse("20000000-0000-0000-0000-000000000001");
+        var seasonId = Guid.Parse("30000000-0000-0000-0000-000000000001");
+        var movie = new Movie { Id = Guid.Parse("10000000-0000-0000-0000-000000000001"), Name = "Cleared" };
+        var season = new Season { Id = seasonId, Name = "Season 1", SeriesId = seriesId };
+        var episode = new Episode { Id = Guid.Parse("40000000-0000-0000-0000-000000000001"), Name = "Pilot", SeriesId = seriesId, SeasonId = seasonId };
+        var preciseLastPlayed = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc).AddTicks(9_999_999);
+
+        var movieDto = ReconcileService.ProjectCompact(movie, new BaseItemDto
+        {
+            Id = movie.Id,
+            Name = movie.Name,
+            Type = BaseItemKind.Movie,
+            LocalTrailerCount = 2,
+            SpecialFeatureCount = 3,
+            UserData = new UserItemDataDto { Key = movie.Id.ToString("N"), Played = true, LastPlayedDate = preciseLastPlayed },
+        });
+        using var movieDoc = ToJson(movieDto);
+        var mRoot = movieDoc.RootElement;
+        Assert.Equal(JsonValueKind.Array, mRoot.GetProperty("Genres").ValueKind);
+        Assert.Equal(0, mRoot.GetProperty("Genres").GetArrayLength());
+        Assert.Equal(0, mRoot.GetProperty("Studios").GetArrayLength());
+        Assert.Equal(0, mRoot.GetProperty("BackdropImageTags").GetArrayLength());
+        Assert.Equal(0, mRoot.GetProperty("RemoteTrailers").GetArrayLength());
+        Assert.Equal(JsonValueKind.Object, mRoot.GetProperty("ImageTags").ValueKind);
+        Assert.Empty(mRoot.GetProperty("ImageTags").EnumerateObject());
+        Assert.Equal(JsonValueKind.Object, mRoot.GetProperty("ProviderIds").ValueKind);
+        Assert.Empty(mRoot.GetProperty("ProviderIds").EnumerateObject());
+        Assert.Equal(2, mRoot.GetProperty("LocalTrailerCount").GetInt32());
+        Assert.Equal(3, mRoot.GetProperty("SpecialFeatureCount").GetInt32());
+        Assert.Equal(
+            new DateTime(2026, 6, 1, 12, 0, 0, 999, DateTimeKind.Utc),
+            movieDto.UserData!.LastPlayedDate);
+        Assert.Equal(
+            "1:0:0:-1:1780315200",
+            ReconcileService.UserDataFingerprint(true, false, 0, null, preciseLastPlayed));
+
+        BaseItemDto ChildFull(BaseItem child, BaseItemKind kind) => new()
+        {
+            Id = child.Id,
+            Name = child.Name,
+            Type = kind,
+            SeriesId = seriesId,
+            ParentBackdropItemId = seriesId,
+            ParentBackdropImageTags = ["pbd-1", "pbd-2"],
+            SeriesPrimaryImageTag = "sp-1",
+            ParentThumbItemId = seasonId,
+            ParentThumbImageTag = "pt-1",
+            SeriesThumbImageTag = "st-1",
+            ParentLogoItemId = seriesId,
+            ParentLogoImageTag = "pl-1",
+            LocalTrailerCount = kind == BaseItemKind.Season ? 1 : null,
+            SpecialFeatureCount = kind == BaseItemKind.Season ? 4 : null,
+        };
+
+        using var seasonDoc = ToJson(ReconcileService.ProjectCompact(season, ChildFull(season, BaseItemKind.Season)));
+        var sRoot = seasonDoc.RootElement;
+        Assert.Equal(1, sRoot.GetProperty("LocalTrailerCount").GetInt32());
+        Assert.Equal(4, sRoot.GetProperty("SpecialFeatureCount").GetInt32());
+        Assert.Equal(JsonValueKind.Array, sRoot.GetProperty("RemoteTrailers").ValueKind);
+
+        using var epDoc = ToJson(ReconcileService.ProjectCompact(episode, ChildFull(episode, BaseItemKind.Episode)));
+        var eRoot = epDoc.RootElement;
+        foreach (var childRoot in new[] { sRoot, eRoot })
+        {
+            Assert.Equal(ReconcileService.FormatId(seriesId), childRoot.GetProperty("ParentBackdropItemId").GetString());
+            Assert.Equal(["pbd-1"], childRoot.GetProperty("ParentBackdropImageTags").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            Assert.Equal("sp-1", childRoot.GetProperty("SeriesPrimaryImageTag").GetString());
+            Assert.Equal(ReconcileService.FormatId(seasonId), childRoot.GetProperty("ParentThumbItemId").GetString());
+            Assert.Equal("pt-1", childRoot.GetProperty("ParentThumbImageTag").GetString());
+            Assert.Equal("st-1", childRoot.GetProperty("SeriesThumbImageTag").GetString());
+            Assert.Equal(ReconcileService.FormatId(seriesId), childRoot.GetProperty("ParentLogoItemId").GetString());
+            Assert.Equal("pl-1", childRoot.GetProperty("ParentLogoImageTag").GetString());
+            Assert.Equal(JsonValueKind.Object, childRoot.GetProperty("ImageTags").ValueKind);
+        }
+        foreach (var omitted in new[] { "Overview", "Genres", "Studios", "ProviderIds", "BackdropImageTags", "RemoteTrailers", "LocalTrailerCount", "SpecialFeatureCount" })
+        {
+            Assert.False(eRoot.TryGetProperty(omitted, out _));
+        }
+    }
+
+    [Fact]
+    public void InventoryQueriesOneKindPerPageUsesItemIdBatchesHandlesDeletionsPolicyChangesAndRestarts()
+    {
+        var m1 = new Movie { Id = Guid.Parse("10000000-0000-0000-0000-000000000001"), Name = "M1" };
+        var m2 = new Movie { Id = Guid.Parse("20000000-0000-0000-0000-000000000002"), Name = "M2" };
+        var m3 = new Movie { Id = Guid.Parse("30000000-0000-0000-0000-000000000003"), Name = "M3" };
+        var show = new Series { Id = Guid.Parse("40000000-0000-0000-0000-000000000004"), Name = "Show" };
+        var ep = new Episode { Id = Guid.Parse("50000000-0000-0000-0000-000000000005"), Name = "Ep", SeriesId = show.Id };
+
+        var visibleItems = new List<BaseItem> { ep, m3, show, m1, m2 };
+        var harness = CreateHarness(visibleItems);
+
+        // Page 1: only count queries (Limit == 0) may mention Episode.
+        var p1Ok = Assert.IsType<OkObjectResult>(harness.Controller.Inventory(limit: 2));
+        using var p1Doc = ToJson(p1Ok.Value!);
+        var p1 = p1Doc.RootElement;
+        Assert.Equal(4, p1.GetProperty("TotalTitles").GetInt32());
+        Assert.Equal(1, p1.GetProperty("TotalEpisodes").GetInt32());
+        Assert.True(p1.GetProperty("HasMore").GetBoolean());
+        Assert.Equal("Movie", p1.GetProperty("NextAfterKind").GetString());
+        Assert.Equal(ReconcileService.FormatId(m2.Id), p1.GetProperty("NextAfterId").GetString());
+        Assert.DoesNotContain(
+            harness.Queries,
+            q => q.Limit != 0 && q.IncludeItemTypes.Contains(BaseItemKind.Episode));
+        Assert.Contains(
+            harness.Queries,
+            q => q.Limit != 0 && q.IncludeItemTypes.SequenceEqual([BaseItemKind.Movie]) && q.ItemIds.Length == 0);
+
+        // Delete m3 before page 2: page 2 fetches [m3] by ItemIds, sees it missing, and tops up with Series.
+        harness.Queries.Clear();
+        visibleItems.Remove(m3);
+        var p2Ok = Assert.IsType<OkObjectResult>(harness.Controller.Inventory(
+            afterKind: "Movie",
+            afterId: ReconcileService.FormatId(m2.Id),
+            limit: 2));
+        using var p2Doc = ToJson(p2Ok.Value!);
+        var p2 = p2Doc.RootElement;
+        Assert.Contains(
+            harness.Queries,
+            q => q.IncludeItemTypes.SequenceEqual([BaseItemKind.Movie]) && q.ItemIds.SequenceEqual([m3.Id]));
+        var p2Ids = p2.GetProperty("Items").EnumerateArray().Select(e => e.GetProperty("Id").GetString()!).ToArray();
+        Assert.Equal([ReconcileService.FormatId(show.Id), ReconcileService.FormatId(ep.Id)], p2Ids);
+        Assert.False(p2.GetProperty("HasMore").GetBoolean());
+
+        // Repopulate movies to verify policy change bypasses stale cache and page 1 invalidates it.
+        var m4 = new Movie { Id = Guid.Parse("35000000-0000-0000-0000-000000000006"), Name = "M4" };
+        visibleItems.Add(m3);
+        var restartOk = Assert.IsType<OkObjectResult>(harness.Controller.Inventory(limit: 2));
+        using var restartDoc = ToJson(restartOk.Value!);
+        Assert.Equal(ReconcileService.FormatId(m2.Id), restartDoc.RootElement.GetProperty("NextAfterId").GetString());
+
+        // Policy change invalidates cache key (must perform fresh Movie scan rather than ItemIds lookup).
+        harness.Queries.Clear();
+        visibleItems.Add(m4);
+        harness.Policy.EnableAllFolders = false;
+        var afterPolicyOk = Assert.IsType<OkObjectResult>(harness.Controller.Inventory(
+            afterKind: "Movie",
+            afterId: ReconcileService.FormatId(m2.Id),
+            limit: 2));
+        using var afterPolicyDoc = ToJson(afterPolicyOk.Value!);
+        Assert.Contains(
+            harness.Queries,
+            q => q.Limit != 0 && q.IncludeItemTypes.SequenceEqual([BaseItemKind.Movie]) && q.ItemIds.Length == 0);
+        Assert.Equal(
+            [ReconcileService.FormatId(m3.Id), ReconcileService.FormatId(m4.Id)],
+            afterPolicyDoc.RootElement.GetProperty("Items").EnumerateArray().Select(e => e.GetProperty("Id").GetString()!).ToArray());
+
+        // Restarting at page 1 invalidates the cached Movie IDs so the next request performs a fresh Movie scan.
+        harness.Queries.Clear();
+        Assert.IsType<OkObjectResult>(harness.Controller.Inventory(limit: 1));
+        harness.Queries.Clear();
+        Assert.IsType<OkObjectResult>(harness.Controller.Inventory(limit: 1));
+        Assert.Contains(
+            harness.Queries,
+            q => q.Limit != 0 && q.IncludeItemTypes.SequenceEqual([BaseItemKind.Movie]) && q.ItemIds.Length == 0);
+    }
+
+    [Fact]
     public void CrossPlatformBucketHashVectorIsDeterministic()
     {
         // Shared vector verified identically in Swift JellyfinKitTests.
@@ -282,6 +442,7 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
         public required OpalController Controller { get; init; }
         public required UserPolicy Policy { get; init; }
         public required Action<Guid, UserItemData> SetUserData { get; init; }
+        public List<InternalItemsQuery> Queries { get; } = [];
     }
 
     private TestHarness CreateHarness(List<BaseItem> visibleItems)
@@ -360,6 +521,7 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
         disposables.Add(journal);
         disposables.Add(push);
 
+        TestHarness? harness = null;
         var controller = new OpalController(
             users.Object,
             library.Object,
@@ -376,6 +538,7 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
             {
                 Assert.Same(user, query.User);
                 Assert.True(query.Recursive);
+                harness?.Queries.Add(query);
                 IEnumerable<BaseItem> items = visibleItems;
                 if (query.IncludeItemTypes is { Length: > 0 } kinds)
                 {
@@ -398,12 +561,13 @@ public sealed class Phase3ReconcileAndInventoryTests : IDisposable
             },
         };
 
-        return new TestHarness
+        harness = new TestHarness
         {
             Controller = controller,
             Policy = policy,
             SetUserData = (id, data) => userDataMap[id] = data,
         };
+        return harness;
     }
 
     private static (string Cursor, string Scheme, Dictionary<string, (int Count, string Hash)> Buckets) ReadBuckets(IActionResult actionResult)
@@ -558,12 +722,96 @@ public sealed class Phase3VisualAndPlaybackHintsTests : IDisposable
     }
 
     [Fact]
+    public async Task VisualHintsDoNotCacheTransientFailuresOrCancellationsAndPersistConcurrently()
+    {
+        var logoPath = Path.Combine(tempDir, "flaky-logo.png");
+        var transparentPath = Path.Combine(tempDir, "empty-logo.png");
+        var movie = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Flaky",
+            ImageInfos = [new ItemImageInfo { Type = ImageType.Logo, Path = logoPath }],
+        };
+        var emptyMovie = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Name = "Empty",
+            ImageInfos = [new ItemImageInfo { Type = ImageType.Logo, Path = transparentPath }],
+        };
+        File.WriteAllBytes(transparentPath, EncodeRgbaPng(8, 8, (_, _) => (0, 0, 0, 0)));
+
+        var calls = 0;
+        var emptyCalls = 0;
+        var cancelDuringProcess = true;
+        using var cts = new CancellationTokenSource();
+        var processor = new Mock<IImageProcessor>();
+        processor.Setup(p => p.GetImageCacheTag(movie, It.IsAny<ItemImageInfo>())).Returns("logo-1");
+        processor.Setup(p => p.GetImageCacheTag(emptyMovie, It.IsAny<ItemImageInfo>())).Returns("empty-1");
+        processor.Setup(p => p.ProcessImage(It.IsAny<ImageProcessingOptions>()))
+            .Returns((ImageProcessingOptions opts) =>
+            {
+                if (opts.Item == emptyMovie)
+                {
+                    emptyCalls++;
+                    return Task.FromResult<(string Path, string? MimeType, DateTime DateModified)>((transparentPath, "image/png", DateTime.UtcNow));
+                }
+                calls++;
+                if (calls == 1)
+                {
+                    return Task.FromException<(string Path, string? MimeType, DateTime DateModified)>(new IOException("transient"));
+                }
+                if (cancelDuringProcess)
+                {
+                    cancelDuringProcess = false;
+                    cts.Cancel();
+                    throw new OperationCanceledException(cts.Token);
+                }
+                return Task.FromResult<(string Path, string? MimeType, DateTime DateModified)>((opts.Image.Path, "image/png", DateTime.UtcNow));
+            });
+
+        var paths = new Mock<IApplicationPaths>();
+        paths.SetupGet(p => p.CachePath).Returns(tempDir);
+        var service = new VisualHintsService(paths.Object, processor.Object);
+
+        // 1. Transient failure (file absent too) must not poison cache.
+        var fail1 = await service.GetHintsAsync([movie], maxComputeBudget: 4);
+        Assert.Empty(fail1);
+
+        // 2. Cancellation must not poison cache.
+        File.WriteAllBytes(logoPath, EncodeRgbaPng(10, 10, (x, y) =>
+            x is >= 2 and <= 7 && y is >= 3 and <= 6 ? ((byte)255, (byte)255, (byte)255, (byte)255) : ((byte)0, (byte)0, (byte)0, (byte)0)));
+        var cancelled = await service.GetHintsAsync([movie], maxComputeBudget: 4, cancellationToken: cts.Token);
+        Assert.Empty(cancelled);
+
+        // 3. Next call succeeds.
+        var recovered = await service.GetHintsAsync([movie], maxComputeBudget: 4);
+        Assert.True(recovered.ContainsKey(ReconcileService.FormatId(movie.Id)));
+        Assert.Equal(3, calls);
+
+        // 4. Transparent PNG is genuinely empty and IS cached as null (no repeat processing).
+        Assert.Empty(await service.GetHintsAsync([emptyMovie], maxComputeBudget: 4));
+        Assert.Empty(await service.GetHintsAsync([emptyMovie], maxComputeBudget: 4));
+        Assert.Equal(1, emptyCalls);
+
+        // 5. Concurrent persistence leaves no .tmp files behind.
+        var batch = Enumerable.Range(0, 8).Select(i =>
+        {
+            var p = Path.Combine(tempDir, $"conc-{i}.png");
+            File.WriteAllBytes(p, EncodeRgbaPng(16, 9, (_, _) => ((byte)(i * 25), (byte)120, (byte)200, (byte)255)));
+            var item = new Movie { Id = Guid.NewGuid(), Name = $"M{i}", ImageInfos = [new ItemImageInfo { Type = ImageType.Backdrop, Path = p }] };
+            processor.Setup(pr => pr.GetImageCacheTag(item, It.IsAny<ItemImageInfo>())).Returns($"bd-{i}");
+            return item;
+        }).ToArray();
+        await Task.WhenAll(batch.Select(item => service.GetHintsAsync([item], maxComputeBudget: 2)));
+        Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+    }
+
+    [Fact]
     public async Task HomeIncludesInlineVisualHintsForMoviesAndEpisodeParentSeries()
     {
         var backdropPath = Path.Combine(tempDir, "home-bd.png");
         File.WriteAllBytes(backdropPath, EncodeRgbaPng(32, 18, (_, _) => ((byte)200, (byte)90, (byte)30, (byte)255)));
 
-        var user = new User("viewer", "auth", "reset");
         var series = new Series
         {
             Id = Guid.NewGuid(),
@@ -572,44 +820,13 @@ public sealed class Phase3VisualAndPlaybackHintsTests : IDisposable
         };
         var episode = new Episode { Id = Guid.NewGuid(), Name = "Pilot", SeriesId = series.Id };
 
-        var users = new Mock<IUserManager>();
-        users.Setup(u => u.GetUserById(user.Id)).Returns(user);
-        var library = new Mock<ILibraryManager>();
-        library.Setup(l => l.GetItemsResult(It.IsAny<InternalItemsQuery>())).Returns(new QueryResult<BaseItem>([episode]));
-        library.Setup(l => l.GetItemById(series.Id)).Returns(series);
-        var tv = new Mock<ITVSeriesManager>();
-        tv.Setup(s => s.GetNextUp(It.IsAny<NextUpQuery>(), It.IsAny<DtoOptions>())).Returns(new QueryResult<BaseItem>());
-        var views = new Mock<IUserViewManager>();
-        views.Setup(v => v.GetUserViews(It.IsAny<UserViewQuery>())).Returns([]);
-        views.Setup(v => v.GetLatestItems(It.IsAny<LatestItemsQuery>(), It.IsAny<DtoOptions>())).Returns([]);
-        var dto = new Mock<IDtoService>();
-        dto.Setup(d => d.GetBaseItemDtos(It.IsAny<IReadOnlyList<BaseItem>>(), It.IsAny<DtoOptions>(), user, It.IsAny<BaseItem?>()))
-            .Returns([]);
-        var userData = new Mock<IUserDataManager>();
-        var processor = new Mock<IImageProcessor>();
-        processor.Setup(p => p.GetImageCacheTag(series, It.IsAny<ItemImageInfo>())).Returns("bd-home");
-        processor.Setup(p => p.ProcessImage(It.IsAny<ImageProcessingOptions>()))
-            .ReturnsAsync((ImageProcessingOptions opts) => (opts.Image.Path, "image/png", DateTime.UtcNow));
-
-        var paths = new Mock<IApplicationPaths>();
-        paths.SetupGet(p => p.DataPath).Returns(tempDir);
-        paths.SetupGet(p => p.CachePath).Returns(tempDir);
-        using var journal = new ChangeJournal(paths.Object, library.Object, userData.Object);
-        using var push = new PushNotificationService(paths.Object, library.Object, users.Object, userData.Object,
-            new Mock<IServerApplicationHost>().Object, NullLogger<PushNotificationService>.Instance);
-        var hintsService = new VisualHintsService(paths.Object, processor.Object);
-        var controller = new OpalController(users.Object, library.Object, dto.Object, tv.Object, views.Object,
-            userData.Object, new Mock<ISimilarItemsManager>().Object, new Mock<IPlaylistManager>().Object,
-            journal, push, hintsService, playbackHints: null, entityAccess: new FakeCompanionEntityAccess())
-        {
-            ControllerContext = new ControllerContext
-            {
-                HttpContext = new DefaultHttpContext
-                {
-                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("Jellyfin-UserId", user.Id.ToString())], "test")),
-                },
-            },
-        };
+        var (controller, library, journal, push) = CreateHomeController(
+            [episode],
+            [series],
+            imageTag: "bd-home",
+            out _);
+        using var _j = journal;
+        using var _p = push;
 
         var ok = Assert.IsType<OkObjectResult>(await controller.Home(limit: 12));
         using var doc = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value!));
@@ -617,6 +834,105 @@ public sealed class Phase3VisualAndPlaybackHintsTests : IDisposable
         var seriesHint = hints.GetProperty(ReconcileService.FormatId(series.Id));
         Assert.Equal("bd-home", seriesHint.GetProperty("BackdropTag").GetString());
         Assert.True(seriesHint.GetProperty("HeroEdgeColour").GetProperty("R").GetDouble() > 0.7);
+        library.Verify(l => l.GetItemById(It.IsAny<Guid>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task HomeVisualHintsExcludeHiddenParentsAndScopeLatestShowLookupToUser()
+    {
+        var backdropPath = Path.Combine(tempDir, "auth-bd.png");
+        File.WriteAllBytes(backdropPath, EncodeRgbaPng(32, 18, (_, _) => ((byte)40, (byte)180, (byte)90, (byte)255)));
+
+        var hiddenResumeShow = new Series { Id = Guid.NewGuid(), Name = "Hidden Resume", ImageInfos = [new ItemImageInfo { Type = ImageType.Backdrop, Path = backdropPath }] };
+        var hiddenLatestShow = new Series { Id = Guid.NewGuid(), Name = "Hidden Latest", ImageInfos = [new ItemImageInfo { Type = ImageType.Backdrop, Path = backdropPath }] };
+        var visibleLatestShow = new Series { Id = Guid.NewGuid(), Name = "Visible Latest", ImageInfos = [new ItemImageInfo { Type = ImageType.Backdrop, Path = backdropPath }] };
+
+        var resumeEp = new Episode { Id = Guid.NewGuid(), SeriesId = hiddenResumeShow.Id };
+        var hiddenLatestEp = new Episode { Id = Guid.NewGuid(), SeriesId = hiddenLatestShow.Id, DateCreated = new DateTime(2026, 6, 2, 0, 0, 0, DateTimeKind.Utc) };
+        var visibleLatestEp = new Episode { Id = Guid.NewGuid(), SeriesId = visibleLatestShow.Id, DateCreated = new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc) };
+
+        var entityAccess = new FakeCompanionEntityAccess();
+        entityAccess.HiddenItemIds.Add(hiddenResumeShow.Id);
+        entityAccess.HiddenItemIds.Add(hiddenLatestShow.Id);
+
+        var (controller, library, journal, push) = CreateHomeController(
+            [resumeEp],
+            [hiddenResumeShow],
+            imageTag: "bd-tag",
+            out var user,
+            latestShowGroups:
+            [
+                Tuple.Create<BaseItem, List<BaseItem>>(hiddenLatestShow, [hiddenLatestEp]),
+                Tuple.Create<BaseItem, List<BaseItem>>(visibleLatestShow, [visibleLatestEp]),
+            ],
+            entityAccess: entityAccess);
+        using var _j = journal;
+        using var _p = push;
+        library.Setup(l => l.GetItemById<Series>(hiddenLatestShow.Id, user)).Returns(hiddenLatestShow);
+        library.Setup(l => l.GetItemById<Series>(visibleLatestShow.Id, user)).Returns(visibleLatestShow);
+
+        var ok = Assert.IsType<OkObjectResult>(await controller.Home(limit: 12));
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value!));
+        var hints = doc.RootElement.GetProperty("VisualHints");
+        Assert.False(hints.TryGetProperty(ReconcileService.FormatId(hiddenResumeShow.Id), out _));
+        Assert.False(hints.TryGetProperty(ReconcileService.FormatId(hiddenLatestShow.Id), out _));
+        Assert.True(hints.TryGetProperty(ReconcileService.FormatId(visibleLatestShow.Id), out _));
+        library.Verify(l => l.GetItemById(It.IsAny<Guid>()), Times.Never);
+    }
+
+    private (OpalController Controller, Mock<ILibraryManager> Library, ChangeJournal Journal, PushNotificationService Push) CreateHomeController(
+        BaseItem[] resumeItems,
+        BaseItem[] parentSeries,
+        string imageTag,
+        out User user,
+        List<Tuple<BaseItem, List<BaseItem>>>? latestShowGroups = null,
+        FakeCompanionEntityAccess? entityAccess = null)
+    {
+        var viewer = new User("viewer", "auth", "reset");
+        user = viewer;
+        var users = new Mock<IUserManager>();
+        users.Setup(u => u.GetUserById(viewer.Id)).Returns(viewer);
+        var library = new Mock<ILibraryManager>();
+        library.Setup(l => l.GetItemsResult(It.IsAny<InternalItemsQuery>()))
+            .Returns((InternalItemsQuery q) => q.IsResumable == true
+                ? new QueryResult<BaseItem>(resumeItems)
+                : new QueryResult<BaseItem>(parentSeries));
+        var tv = new Mock<ITVSeriesManager>();
+        tv.Setup(s => s.GetNextUp(It.IsAny<NextUpQuery>(), It.IsAny<DtoOptions>())).Returns(new QueryResult<BaseItem>());
+        var views = new Mock<IUserViewManager>();
+        views.Setup(v => v.GetUserViews(It.IsAny<UserViewQuery>())).Returns([]);
+        views.Setup(v => v.GetLatestItems(It.IsAny<LatestItemsQuery>(), It.IsAny<DtoOptions>()))
+            .Returns((LatestItemsQuery q, DtoOptions _) =>
+                latestShowGroups is not null && q.IncludeItemTypes.Contains(BaseItemKind.Episode) ? latestShowGroups : []);
+        var dto = new Mock<IDtoService>();
+        dto.Setup(d => d.GetBaseItemDtos(It.IsAny<IReadOnlyList<BaseItem>>(), It.IsAny<DtoOptions>(), viewer, It.IsAny<BaseItem?>()))
+            .Returns([]);
+        var userData = new Mock<IUserDataManager>();
+        var processor = new Mock<IImageProcessor>();
+        processor.Setup(p => p.GetImageCacheTag(It.IsAny<BaseItem>(), It.IsAny<ItemImageInfo>())).Returns(imageTag);
+        processor.Setup(p => p.ProcessImage(It.IsAny<ImageProcessingOptions>()))
+            .ReturnsAsync((ImageProcessingOptions opts) => (opts.Image.Path, "image/png", DateTime.UtcNow));
+
+        var paths = new Mock<IApplicationPaths>();
+        paths.SetupGet(p => p.DataPath).Returns(tempDir);
+        paths.SetupGet(p => p.CachePath).Returns(tempDir);
+        var journal = new ChangeJournal(paths.Object, library.Object, userData.Object);
+        var push = new PushNotificationService(paths.Object, library.Object, users.Object, userData.Object,
+            new Mock<IServerApplicationHost>().Object, NullLogger<PushNotificationService>.Instance);
+        var hintsService = new VisualHintsService(paths.Object, processor.Object);
+        var controller = new OpalController(users.Object, library.Object, dto.Object, tv.Object, views.Object,
+            userData.Object, new Mock<ISimilarItemsManager>().Object, new Mock<IPlaylistManager>().Object,
+            journal, push, hintsService, playbackHints: null, entityAccess: entityAccess ?? new FakeCompanionEntityAccess())
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("Jellyfin-UserId", viewer.Id.ToString())], "test")),
+                },
+            },
+        };
+        return (controller, library, journal, push);
     }
 
     [Fact]

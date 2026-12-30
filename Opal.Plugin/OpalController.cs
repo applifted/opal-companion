@@ -110,6 +110,7 @@ public sealed class OpalController : ControllerBase
     private readonly PushNotificationService push;
     private readonly VisualHintsService? visualHints;
     private readonly PlaybackHintsService? playbackHints;
+    private readonly InventoryIndexCache inventoryCache;
     private readonly IProviderManager? providerManager;
     private readonly IFileSystem? fileSystem;
     private readonly ICompanionEntityAccess entityAccess;
@@ -131,8 +132,9 @@ public sealed class OpalController : ControllerBase
         VisualHintsService? visualHints = null,
         PlaybackHintsService? playbackHints = null,
         IProviderManager? providerManager = null,
-        IFileSystem? fileSystem = null)
-        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, providerManager, fileSystem)
+        IFileSystem? fileSystem = null,
+        InventoryIndexCache? inventoryCache = null)
+        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, providerManager, fileSystem, inventoryCache)
     {
     }
 
@@ -151,7 +153,8 @@ public sealed class OpalController : ControllerBase
         PlaybackHintsService? playbackHints,
         ICompanionEntityAccess? entityAccess,
         IProviderManager? providerManager = null,
-        IFileSystem? fileSystem = null)
+        IFileSystem? fileSystem = null,
+        InventoryIndexCache? inventoryCache = null)
     {
         this.users = users;
         this.library = library;
@@ -165,6 +168,7 @@ public sealed class OpalController : ControllerBase
         this.push = push;
         this.visualHints = visualHints;
         this.playbackHints = playbackHints;
+        this.inventoryCache = inventoryCache ?? new InventoryIndexCache();
         this.providerManager = providerManager;
         this.fileSystem = fileSystem;
         this.entityAccess = entityAccess ?? JellyfinCompanionEntityAccess.Instance;
@@ -196,6 +200,21 @@ public sealed class OpalController : ControllerBase
         QueryItemsOverride is not null
             ? QueryItemsOverride(query)
             : library.GetUserRootFolder().GetItems(query).Items;
+
+    private int QueryUserRootCount(User user, BaseItemKind[] kinds)
+    {
+        var query = new InternalItemsQuery(user)
+        {
+            Recursive = true,
+            IncludeItemTypes = kinds,
+            CollapseBoxSetItems = false,
+            Limit = 0,
+            EnableTotalRecordCount = true,
+        };
+        return QueryItemsOverride is not null
+            ? QueryItemsOverride(query).Count
+            : library.GetUserRootFolder().GetItems(query).TotalRecordCount;
+    }
 
     private string PolicyHash(User user) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(users.GetUserDto(user).Policy))));
@@ -239,10 +258,11 @@ public sealed class OpalController : ControllerBase
             .Where(id => id != Guid.Empty)
             .Distinct()
             .ToArray();
+        BaseItem[] parentSeries = [];
         BaseItemDto[] parentSeriesDtos = [];
         if (parentSeriesIds.Length > 0)
         {
-            var parentSeries = library.GetItemsResult(new InternalItemsQuery(user)
+            parentSeries = library.GetItemsResult(new InternalItemsQuery(user)
             {
                 Recursive = true,
                 ItemIds = parentSeriesIds,
@@ -250,7 +270,7 @@ public sealed class OpalController : ControllerBase
                 CollapseBoxSetItems = false,
                 DtoOptions = options,
                 EnableTotalRecordCount = false,
-            }).Items.Where(item => entityAccess.IsVisibleStandalone(item, user)).DistinctBy(i => i.Id).ToArray();
+            }).Items.OfType<Series>().Where(item => entityAccess.IsVisibleStandalone(item, user)).DistinctBy(i => i.Id).ToArray();
             if (parentSeries.Length > 0)
             {
                 parentSeriesDtos = dto.GetBaseItemDtos(parentSeries, options, user).ToArray();
@@ -274,8 +294,13 @@ public sealed class OpalController : ControllerBase
         Dictionary<string, VisualHintDto>? hints = null;
         if (visualHints is not null)
         {
+            var authorizedParents = parentSeries.ToDictionary(s => s.Id);
+            var alreadyCheckedParentIds = parentSeriesIds.ToHashSet();
             var hintCandidates = CollectVisualHintTargets(
-                resume.Items.Concat(next.Items).Concat(latestMovieItems).Concat(latestShowItems));
+                resume.Items.Concat(next.Items).Concat(latestMovieItems).Concat(latestShowItems),
+                user,
+                authorizedParents,
+                alreadyCheckedParentIds);
             var computed = await visualHints.GetHintsAsync(hintCandidates, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (computed.Count > 0)
             {
@@ -291,38 +316,45 @@ public sealed class OpalController : ControllerBase
             VisualHints = hints });
     }
 
-    internal IEnumerable<BaseItem> CollectVisualHintTargets(IEnumerable<BaseItem> items)
+    internal IEnumerable<BaseItem> CollectVisualHintTargets(
+        IEnumerable<BaseItem> items,
+        User user,
+        IReadOnlyDictionary<Guid, BaseItem>? authorizedParents = null,
+        IReadOnlySet<Guid>? alreadyCheckedParentIds = null)
     {
         var seen = new HashSet<Guid>();
         foreach (var item in items)
         {
             if (item is null || item.Id == Guid.Empty) continue;
-            if (item is Episode episode && episode.SeriesId != Guid.Empty)
+            var parentId = item switch
             {
-                if (seen.Add(episode.SeriesId) && library.GetItemById(episode.SeriesId) is { } parent)
+                Episode ep => ep.SeriesId,
+                Season sn => sn.SeriesId,
+                _ => Guid.Empty,
+            };
+            if (parentId != Guid.Empty)
+            {
+                if (!seen.Add(parentId)) continue;
+                if (authorizedParents is not null && authorizedParents.TryGetValue(parentId, out var knownParent))
                 {
-                    yield return parent;
+                    yield return knownParent;
+                }
+                else if (alreadyCheckedParentIds is null || !alreadyCheckedParentIds.Contains(parentId))
+                {
+                    if (library.GetItemById<Series>(parentId, user) is { } parent
+                        && entityAccess.IsVisibleStandalone(parent, user))
+                    {
+                        yield return parent;
+                    }
                 }
                 continue;
             }
-            if (item is Season season && season.SeriesId != Guid.Empty)
-            {
-                if (seen.Add(season.SeriesId) && library.GetItemById(season.SeriesId) is { } parent)
-                {
-                    yield return parent;
-                }
-                continue;
-            }
-            if (seen.Add(item.Id))
+            if (seen.Add(item.Id) && entityAccess.IsVisibleStandalone(item, user))
             {
                 yield return item;
             }
         }
     }
-
-    /// Reusable helper for Phase 1's Detail endpoint to attach optional playback startup hints.
-    internal Task<PlaybackStartupHintsDto?> GetPlaybackHintsAsync(BaseItem item, CancellationToken cancellationToken = default) =>
-        playbackHints is null ? Task.FromResult<PlaybackStartupHintsDto?>(null) : playbackHints.GetHintsAsync(item, cancellationToken);
 
     [HttpGet("Detail/{id}")]
     public async Task<IActionResult> Detail(
@@ -524,6 +556,23 @@ public sealed class OpalController : ControllerBase
                 : dto.GetBaseItemDtos(similarList, listOptions, user).ToArray();
         }
 
+        Dictionary<string, PlaybackStartupHintsDto>? playbackHintsById = null;
+        if (playbackHints is not null)
+        {
+            IEnumerable<BaseItem> hintTargets = root is Series
+                ? new BaseItem?[] { actionEpisode, openedEpisode }.OfType<BaseItem>().DistinctBy(i => i.Id)
+                : [root];
+            foreach (var target in hintTargets)
+            {
+                var hint = await playbackHints.GetHintsAsync(target, cancellationToken).ConfigureAwait(false);
+                if (hint is not null)
+                {
+                    playbackHintsById ??= new Dictionary<string, PlaybackStartupHintsDto>(StringComparer.Ordinal);
+                    playbackHintsById[FormatId(target.Id)] = hint;
+                }
+            }
+        }
+
         return Ok(new CompanionDetailResponse
         {
             Item = itemDto,
@@ -535,6 +584,7 @@ public sealed class OpalController : ControllerBase
             Similar = similarDtos,
             LocalTrailers = localTrailers,
             SpecialFeatures = specialFeatures,
+            PlaybackHints = playbackHintsById,
         });
     }
 
@@ -791,42 +841,140 @@ public sealed class OpalController : ControllerBase
         }
 
         var isFirstPage = parsedKind is null;
+        var policy = PolicyHash(user);
         string? cursor = null;
+        int? totalTitles = null;
+        int? totalEpisodes = null;
         if (isFirstPage)
         {
             try
             {
-                cursor = journal.Read(user.Id, PolicyHash(user), cursor: null, limit: 0).Cursor;
+                cursor = journal.Read(user.Id, policy, cursor: null, limit: 0).Cursor;
             }
             catch (IOException)
             {
                 // Still serve compact inventory if the journal is degraded.
             }
+            inventoryCache.InvalidateUser(user.Id);
+            totalTitles = QueryUserRootCount(user, [BaseItemKind.Movie, BaseItemKind.Series]);
+            totalEpisodes = QueryUserRootCount(user, [BaseItemKind.Episode]);
         }
 
-        var remainingKinds = parsedKind is { } startKind
-            ? ReconcileService.OrderedKinds.Where(k => ReconcileService.KindOrder(k) >= ReconcileService.KindOrder(startKind)).ToArray()
-            : ReconcileService.OrderedKinds;
+        var normalizedAfterId = afterId?.Replace("-", string.Empty, StringComparison.Ordinal).ToLowerInvariant();
+        var collected = new List<BaseItem>(limit);
+        var hasMore = false;
+        BaseItemKind? lastKind = null;
+        string? lastId = null;
 
-        var items = QueryUserRootItems(new InternalItemsQuery(user)
+        var startKindIdx = parsedKind is { } pk ? ReconcileService.KindOrder(pk) : 0;
+        for (var kindIdx = startKindIdx; kindIdx < ReconcileService.OrderedKinds.Length; kindIdx++)
         {
-            Recursive = true,
-            IncludeItemTypes = remainingKinds,
-            CollapseBoxSetItems = false,
-            EnableTotalRecordCount = false,
-        });
+            var kind = ReconcileService.OrderedKinds[kindIdx];
+            var floorId = parsedKind == kind ? normalizedAfterId : null;
 
-        var slice = ReconcileService.SliceByKeyset(items, parsedKind, afterId, limit);
-        var compact = ReconcileService.ToCompactDtos(slice.Items, dto, user);
+            var wasCached = inventoryCache.TryGet(user.Id, policy, kind, out var cachedIds);
+            bool hasRemainingInKind;
+            (string Id, Guid Guid)[]? toCache = null;
+
+            if (wasCached)
+            {
+                var pos = InventoryIndexCache.FindFirstAfter(cachedIds, e => e.Id, floorId);
+                while (pos < cachedIds.Length && collected.Count < limit)
+                {
+                    var sliceLen = Math.Min(limit - collected.Count, cachedIds.Length - pos);
+                    var batchGuids = cachedIds[pos..(pos + sliceLen)].Select(e => e.Guid).ToArray();
+                    var fetched = QueryUserRootItems(new InternalItemsQuery(user)
+                    {
+                        Recursive = true,
+                        ItemIds = batchGuids,
+                        IncludeItemTypes = [kind],
+                        CollapseBoxSetItems = false,
+                        EnableTotalRecordCount = false,
+                    });
+                    var byId = fetched
+                        .Where(i => ReconcileService.ItemKindOf(i) == kind)
+                        .DistinctBy(i => i.Id)
+                        .ToDictionary(i => i.Id);
+                    for (var i = 0; i < sliceLen; i++)
+                    {
+                        if (byId.TryGetValue(cachedIds[pos + i].Guid, out var item))
+                        {
+                            collected.Add(item);
+                            lastKind = kind;
+                            lastId = cachedIds[pos + i].Id;
+                        }
+                    }
+                    pos += sliceLen;
+                }
+                hasRemainingInKind = pos < cachedIds.Length;
+            }
+            else
+            {
+                var kindItems = QueryUserRootItems(new InternalItemsQuery(user)
+                {
+                    Recursive = true,
+                    IncludeItemTypes = [kind],
+                    CollapseBoxSetItems = false,
+                    EnableTotalRecordCount = false,
+                });
+                var sorted = kindItems
+                    .Where(item => ReconcileService.ItemKindOf(item) == kind)
+                    .Select(item => (Id: FormatId(item.Id), Item: item))
+                    .OrderBy(entry => entry.Id, StringComparer.Ordinal)
+                    .DistinctBy(entry => entry.Id, StringComparer.Ordinal)
+                    .ToArray();
+                var startPos = InventoryIndexCache.FindFirstAfter(sorted, entry => entry.Id, floorId);
+                var take = Math.Min(limit - collected.Count, sorted.Length - startPos);
+                for (var i = 0; i < take; i++)
+                {
+                    var entry = sorted[startPos + i];
+                    collected.Add(entry.Item);
+                    lastKind = kind;
+                    lastId = entry.Id;
+                }
+                hasRemainingInKind = startPos + take < sorted.Length;
+                if (hasRemainingInKind || collected.Count == limit)
+                {
+                    toCache = sorted.Select(e => (e.Id, e.Item.Id)).ToArray();
+                }
+            }
+
+            if (hasRemainingInKind)
+            {
+                hasMore = true;
+            }
+            else if (collected.Count == limit)
+            {
+                hasMore = kindIdx + 1 < ReconcileService.OrderedKinds.Length
+                    && QueryUserRootCount(user, ReconcileService.OrderedKinds[(kindIdx + 1)..]) > 0;
+            }
+            else
+            {
+                if (wasCached) inventoryCache.Remove(user.Id, policy, kind);
+                continue;
+            }
+
+            if (hasMore && !wasCached && toCache is not null)
+            {
+                inventoryCache.Set(user.Id, policy, kind, toCache);
+            }
+            else if (!hasMore && wasCached)
+            {
+                inventoryCache.Remove(user.Id, policy, kind);
+            }
+            break;
+        }
+
+        var compact = ReconcileService.ToCompactDtos(collected, dto, user);
         return Ok(new
         {
             Cursor = cursor,
             Items = compact,
-            slice.HasMore,
-            slice.NextAfterKind,
-            slice.NextAfterId,
-            TotalTitles = isFirstPage ? slice.TotalTitles : (int?)null,
-            TotalEpisodes = isFirstPage ? slice.TotalEpisodes : (int?)null,
+            HasMore = hasMore,
+            NextAfterKind = hasMore && lastKind is { } lk ? ReconcileService.KindName(lk) : null,
+            NextAfterId = hasMore ? lastId : null,
+            TotalTitles = totalTitles,
+            TotalEpisodes = totalEpisodes,
         });
     }
 
