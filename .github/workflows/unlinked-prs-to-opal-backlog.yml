@@ -1,80 +1,128 @@
 # Keeps pull requests that aren't linked to an issue in the "Opal backlog" org project.
-# Only pull requests opened by people with write access to this repository (the team)
-# are tracked; pull requests from anyone else are triaged by hand.
+# Only pull requests from branches in this repository opened by people with write access
+# (the team) are tracked; fork PRs and external contributors are triaged by hand.
 #
-# - A PR with no linked issue ("Fixes #123" in the description, or linked in the
-#   Development sidebar) is added to the project.
+# - A PR with no linked issue ("Fixes #123", "Part of applifted/opal#123", or linked in
+#   the Development sidebar) is added to the project.
 # - If a linked issue is added later (by editing the description), the PR is removed
 #   from the project again, because the issue already represents the work there.
 # - Merged or closed PRs are moved to Done by the project's own workflows.
 #
-# Requires the repository secret OPAL_PROJECT_TOKEN: a fine-grained personal access
-# token owned by Applifted with Organization permissions -> Projects: Read and write,
-# and access to this repository with Pull requests: Read-only (Metadata: Read-only is
-# included, which the permission check uses).
+# Uses GITHUB_TOKEN to check whether the PR is linked to an issue, and
+# OPAL_PROJECT_TOKEN (Organization -> Projects: Read and write, plus repository
+# Pull requests: Read-only; Metadata: Read-only is included for the permission check)
+# to update the board. Project board sync errors warn instead of failing PR checks.
 name: Unlinked PRs to Opal backlog
 
 on:
-  # pull_request_target so PRs from forks can use the secret once the repo is
-  # public. Safe here: the job never checks out or runs code from the PR.
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, edited, ready_for_review]
 
-permissions: {}
+permissions:
+  pull-requests: read
 
 jobs:
   sync-project:
+    # Skip fork PRs: they do not receive OPAL_PROJECT_TOKEN and are triaged by hand.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+      - name: Check whether PR is linked to an issue
+        id: check-link
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ secrets.OPAL_PROJECT_TOKEN }}
           script: |
-            let permission = 'none';
-            try {
-              ({ data: { permission } } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo, username: context.payload.pull_request.user.login,
-              }));
-            } catch (error) {
-              core.info(`Permission lookup failed: ${error.message}`);
-            }
-            if (!['admin', 'maintain', 'write'].includes(permission)) {
-              core.info('Opened by someone outside the team: not tracked in Opal backlog.');
-              return;
-            }
-
             const prId = context.payload.pull_request.node_id;
-            const { organization } = await github.graphql(
-              `query { organization(login: "Applifted") { projectV2(number: 8) { id } } }`
-            );
-            const projectId = organization.projectV2.id;
-
             const { node: pr } = await github.graphql(
               `query($id: ID!) {
                 node(id: $id) {
                   ... on PullRequest {
                     closingIssuesReferences(first: 1) { totalCount }
-                    projectItems(first: 50) { nodes { id project { id } } }
                   }
                 }
               }`,
               { id: prId }
             );
-            const linked = pr.closingIssuesReferences.totalCount > 0;
-            const item = pr.projectItems.nodes.find(n => n.project.id === projectId);
 
-            if (!linked && !item) {
-              await github.graphql(
-                `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: { projectId: $p, contentId: $c }) { item { id } } }`,
-                { p: projectId, c: prId }
+            const body = context.payload.pull_request.body ?? '';
+            const hasIssueLink = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\s+(?:issue\s+)?(?:[a-z0-9_.-]+\/[a-z0-9_.-]+)?#\d+\b/i.test(body);
+            const linked = (pr?.closingIssuesReferences?.totalCount ?? 0) > 0 || hasIssueLink;
+            core.setOutput('linked', linked ? 'true' : 'false');
+
+      - name: Sync PR with Opal backlog
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_LINKED: ${{ steps.check-link.outputs.linked }}
+        with:
+          github-token: ${{ secrets.OPAL_PROJECT_TOKEN }}
+          script: |
+            try {
+              let permission = 'none';
+              try {
+                ({ data: { permission } } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo, username: context.payload.pull_request.user.login,
+                }));
+              } catch (error) {
+                core.info(`Permission lookup failed: ${error.message}`);
+              }
+              if (!['admin', 'maintain', 'write'].includes(permission)) {
+                core.info('Opened by someone outside the team: not tracked in Opal backlog.');
+                return;
+              }
+
+              const prId = context.payload.pull_request.node_id;
+              const linked = process.env.PR_LINKED === 'true';
+
+              const { organization } = await github.graphql(
+                `query { organization(login: "Applifted") { projectV2(number: 8) { id } } }`
               );
-              core.info('No linked issue: added PR to Opal backlog.');
-            } else if (linked && item) {
-              await github.graphql(
-                `mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }`,
-                { p: projectId, i: item.id }
-              );
-              core.info('PR is now linked to an issue: removed it from Opal backlog.');
-            } else {
-              core.info(linked ? 'Linked to an issue: nothing to do.' : 'Already in Opal backlog.');
+              const projectId = organization?.projectV2?.id;
+              if (!projectId) {
+                core.warning('Could not find Applifted org project #8.');
+                return;
+              }
+
+              if (!linked) {
+                // addProjectV2ItemById is idempotent if the PR is already on the board.
+                await github.graphql(
+                  `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: { projectId: $p, contentId: $c }) { item { id } } }`,
+                  { p: projectId, c: prId }
+                );
+                core.info('No linked issue: ensured PR is in Opal backlog.');
+                return;
+              }
+
+              let prNode = null;
+              try {
+                const { node } = await github.graphql(
+                  `query($id: ID!) {
+                    node(id: $id) {
+                      ... on PullRequest {
+                        projectItems(first: 50) { nodes { id project { id } } }
+                      }
+                    }
+                  }`,
+                  { id: prId }
+                );
+                prNode = node;
+              } catch (error) {
+                core.warning(
+                  `Linked to an issue, but could not check if PR is on Opal backlog ` +
+                  `(ensure OPAL_PROJECT_TOKEN has Pull requests: Read-only on this repository): ${error.message}`
+                );
+                return;
+              }
+
+              const item = prNode?.projectItems?.nodes?.find(n => n.project.id === projectId);
+              if (item) {
+                await github.graphql(
+                  `mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }`,
+                  { p: projectId, i: item.id }
+                );
+                core.info('PR is linked to an issue: removed it from Opal backlog.');
+              } else {
+                core.info('Linked to an issue: nothing to do.');
+              }
+            } catch (error) {
+              core.warning(`Opal backlog PR sync skipped: ${error.message}`);
             }
