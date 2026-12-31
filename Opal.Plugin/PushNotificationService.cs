@@ -177,7 +177,7 @@ public sealed partial class PushNotificationService : IHostedService, IDisposabl
         {
             Timeout = TimeSpan.FromSeconds(15),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("OpalCompanion/1.3.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("OpalCompanion/1.3.1");
         return client;
     }
 
