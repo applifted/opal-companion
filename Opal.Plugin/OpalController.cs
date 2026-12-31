@@ -66,9 +66,7 @@ public sealed class OpalController : ControllerBase
     };
     internal static DtoOptions EpisodeSummaryOptions => new()
     {
-        Fields = [ItemFields.Overview, ItemFields.Genres, ItemFields.DateCreated,
-            ItemFields.Studios, ItemFields.OriginalTitle, ItemFields.RemoteTrailers,
-            ItemFields.ProviderIds, ItemFields.ParentId, ItemFields.MediaSources],
+        Fields = [.. ListOptions.Fields, ItemFields.ParentId],
         EnableUserData = true,
     };
     internal static DtoOptions HydrateMovieOptions => new()
@@ -363,6 +361,7 @@ public sealed class OpalController : ControllerBase
         [FromQuery] bool includeSimilar = false,
         [FromQuery] int limit = 12,
         [FromQuery] bool includePlaybackHints = false,
+        [FromQuery] bool includeExtras = false,
         CancellationToken cancellationToken = default)
     {
         var user = CurrentUser;
@@ -433,7 +432,7 @@ public sealed class OpalController : ControllerBase
         }
 
         var etag = CompanionDetailSupport.ComputeDetailETag(
-            user, root, resolvedSeasonId, seasons, sortedEpisodes, userDataMap, includePlaybackHints);
+            user, root, resolvedSeasonId, seasons, sortedEpisodes, userDataMap, includePlaybackHints, includeExtras);
         Response.Headers.ETag = etag;
         if (CompanionDetailSupport.MatchesIfNoneMatch(Request.Headers.IfNoneMatch, etag))
         {
@@ -515,29 +514,24 @@ public sealed class OpalController : ControllerBase
         var localTrailers = new Dictionary<string, BaseItemDto[]>(StringComparer.Ordinal);
         var specialFeatures = new Dictionary<string, BaseItemDto[]>(StringComparer.Ordinal);
 
-        void AppendClips(BaseItem scopeItem, BaseItemDto scopeDto)
+        if (includeExtras)
         {
-            var key = scopeItem.Id.ToString("N");
-            if ((scopeDto.LocalTrailerCount ?? 0) > 0)
+            foreach (var (scopeItem, scopeDto) in seasons.Zip(seasonDtos).Prepend((root, itemDto)))
             {
-                var trailers = entityAccess.GetLocalTrailers(scopeItem, user);
-                localTrailers[key] = trailers
-                    .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
-                    .ToArray();
+                var key = scopeItem.Id.ToString("N");
+                if ((scopeDto.LocalTrailerCount ?? 0) > 0)
+                {
+                    localTrailers[key] = entityAccess.GetLocalTrailers(scopeItem, user)
+                        .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
+                        .ToArray();
+                }
+                if ((scopeDto.SpecialFeatureCount ?? 0) > 0)
+                {
+                    specialFeatures[key] = entityAccess.GetSpecialFeatures(scopeItem, user)
+                        .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
+                        .ToArray();
+                }
             }
-            if ((scopeDto.SpecialFeatureCount ?? 0) > 0)
-            {
-                var features = entityAccess.GetSpecialFeatures(scopeItem, user);
-                specialFeatures[key] = features
-                    .Select(clip => dto.GetBaseItemDto(clip, fullOptions, user, scopeItem))
-                    .ToArray();
-            }
-        }
-
-        AppendClips(root, itemDto);
-        for (var i = 0; i < seasons.Count && i < seasonDtos.Length; i++)
-        {
-            AppendClips(seasons[i], seasonDtos[i]);
         }
 
         BaseItemDto[]? similarDtos = null;

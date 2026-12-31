@@ -150,25 +150,79 @@ public sealed class DetailTests : IDisposable
                 It.IsAny<LibraryOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([similarMovie]);
 
-        // Without includeSimilar: Similar is null, extras skipped when count == 0.
+        // Default request (includeExtras=false, includeSimilar=false): Similar is null and extras are skipped.
         var c1 = CreateController();
         var r1 = Assert.IsType<OkObjectResult>(await c1.Detail(movie.Id.ToString("N")));
         var body1 = Assert.IsType<CompanionDetailResponse>(r1.Value);
+        var defaultETag = c1.Response.Headers.ETag.ToString();
         Assert.Equal(movie.Id, body1.Item.Id);
         Assert.Null(body1.OpenedEpisode);
         Assert.Null(body1.Similar);
-        Assert.Single(body1.LocalTrailers[movie.Id.ToString("N")]);
+        Assert.Empty(body1.LocalTrailers);
         Assert.Empty(body1.SpecialFeatures);
-        Assert.False(string.IsNullOrEmpty(c1.Response.Headers.ETag));
+        Assert.False(string.IsNullOrEmpty(defaultETag));
+        Assert.Empty(entityAccess.LocalTrailerCalls);
         Assert.Empty(entityAccess.SpecialFeatureCalls);
         similarItems.Verify(s => s.GetSimilarItemsAsync(
             It.IsAny<BaseItem>(), It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<User>(), It.IsAny<DtoOptions>(),
             It.IsAny<int?>(), It.IsAny<LibraryOptions>(), It.IsAny<CancellationToken>()), Times.Never);
 
+        // Opt-in includeExtras=true with stale includeExtras=false ETag returns 200 with count-gated clips and distinct ETag.
+        var cExtras = CreateController(ifNoneMatch: defaultETag);
+        var rExtras = Assert.IsType<OkObjectResult>(await cExtras.Detail(movie.Id.ToString("N"), includeExtras: true));
+        var extrasBody = Assert.IsType<CompanionDetailResponse>(rExtras.Value);
+        var extrasETag = cExtras.Response.Headers.ETag.ToString();
+        Assert.Single(extrasBody.LocalTrailers[movie.Id.ToString("N")]);
+        Assert.Empty(extrasBody.SpecialFeatures);
+        Assert.Equal([movie.Id], entityAccess.LocalTrailerCalls);
+        Assert.Empty(entityAccess.SpecialFeatureCalls);
+        Assert.NotEqual(defaultETag, extrasETag);
+
+        // Calling includeExtras=true with matching extras ETag returns 304 without fetching clips or DTOs.
+        dto.Invocations.Clear();
+        entityAccess.LocalTrailerCalls.Clear();
+        entityAccess.SpecialFeatureCalls.Clear();
+        var cExtras304 = CreateController(ifNoneMatch: extrasETag);
+        Assert.Equal(304, Assert.IsType<StatusCodeResult>(await cExtras304.Detail(movie.Id.ToString("N"), includeExtras: true)).StatusCode);
+        Assert.Empty(entityAccess.LocalTrailerCalls);
+        Assert.Empty(entityAccess.SpecialFeatureCalls);
+        Assert.Empty(dto.Invocations);
+
         // With includeSimilar=true and limit capped at 24 (requesting 50 clamps to 24, 12 stays 12).
         var r2 = Assert.IsType<OkObjectResult>(await CreateController().Detail(movie.Id.ToString("N"), includeSimilar: true, limit: 12));
         var body2 = Assert.IsType<CompanionDetailResponse>(r2.Value);
         Assert.Equal([similarMovie.Id], body2.Similar!.Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task ShowDetailSkipsRootAndSeasonExtrasByDefaultAndIncludesWhenOptedIn()
+    {
+        var show = new Series { Id = Guid.NewGuid(), Name = "Tideway" };
+        var season = new Season { Id = Guid.NewGuid(), SeriesId = show.Id, IndexNumber = 1, Name = "Season 1" };
+        var showFeature = new Video { Id = Guid.NewGuid(), Name = "Making Of" };
+        var seasonTrailer = new Video { Id = Guid.NewGuid(), Name = "Season 1 Trailer" };
+
+        clipCounts[show.Id] = (Trailers: 0, Features: 1);
+        clipCounts[season.Id] = (Trailers: 1, Features: 0);
+        library.Setup(l => l.GetItemById<BaseItem>(show.Id, user)).Returns(show);
+        entityAccess.SeasonsBySeries[show.Id] = [season];
+        entityAccess.EpisodesBySeries[show.Id] = [];
+        entityAccess.SpecialFeaturesByItem[show.Id] = [showFeature];
+        entityAccess.LocalTrailersByItem[season.Id] = [seasonTrailer];
+
+        var defaultBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await CreateController().Detail(show.Id.ToString("N"))).Value);
+        Assert.Empty(defaultBody.LocalTrailers);
+        Assert.Empty(defaultBody.SpecialFeatures);
+        Assert.Empty(entityAccess.LocalTrailerCalls);
+        Assert.Empty(entityAccess.SpecialFeatureCalls);
+
+        var extrasBody = Assert.IsType<CompanionDetailResponse>(
+            Assert.IsType<OkObjectResult>(await CreateController().Detail(show.Id.ToString("N"), includeExtras: true)).Value);
+        Assert.Equal([showFeature.Id], extrasBody.SpecialFeatures[show.Id.ToString("N")].Select(c => c.Id));
+        Assert.Equal([seasonTrailer.Id], extrasBody.LocalTrailers[season.Id.ToString("N")].Select(c => c.Id));
+        Assert.Equal([season.Id], entityAccess.LocalTrailerCalls);
+        Assert.Equal([show.Id], entityAccess.SpecialFeatureCalls);
     }
 
     [Fact]
@@ -197,23 +251,29 @@ public sealed class DetailTests : IDisposable
         Assert.Equal(ep3.Id.ToString("N"), body.ActionEpisodeId);
         Assert.Equal([special.Id, ep1.Id, ep2.Id, ep3.Id, ep4.Id], body.Episodes.Select(e => e.Id));
 
-        // Check tiered DtoOptions: ep3 full, ep4 summary (with Overview & MediaSources), others inventory.
+        // Check tiered DtoOptions: ep3 full, ep4 summary (with Overview, without MediaSources/MediaStreams/People), others inventory.
         var fullCall = Assert.Single(dtoBatchCalls, c => c.Ids.SequenceEqual([ep3.Id]));
         Assert.Contains(ItemFields.People, fullCall.Options.Fields);
+        Assert.Contains(ItemFields.MediaSources, fullCall.Options.Fields);
+        Assert.Contains(ItemFields.MediaStreams, fullCall.Options.Fields);
         var summaryCall = Assert.Single(dtoBatchCalls, c => c.Ids.SequenceEqual([ep4.Id]));
         Assert.Contains(ItemFields.Overview, summaryCall.Options.Fields);
-        Assert.Contains(ItemFields.MediaSources, summaryCall.Options.Fields);
+        Assert.DoesNotContain(ItemFields.MediaSources, summaryCall.Options.Fields);
+        Assert.DoesNotContain(ItemFields.MediaStreams, summaryCall.Options.Fields);
         Assert.DoesNotContain(ItemFields.People, summaryCall.Options.Fields);
         var inventoryCall = Assert.Single(dtoBatchCalls, c => c.Ids.SequenceEqual([special.Id, ep1.Id, ep2.Id]));
         Assert.DoesNotContain(ItemFields.Overview, inventoryCall.Options.Fields);
         Assert.DoesNotContain(ItemFields.MediaSources, inventoryCall.Options.Fields);
+        Assert.DoesNotContain(ItemFields.MediaStreams, inventoryCall.Options.Fields);
 
         // Explicit season override selects season 1 (including special assigned to season1 and mapping ep2 by unique season number).
         dtoBatchCalls.Clear();
         var overrideRes = Assert.IsType<OkObjectResult>(await CreateController().Detail(show.Id.ToString("N"), seasonId: season1.Id.ToString("N")));
         var overrideBody = Assert.IsType<CompanionDetailResponse>(overrideRes.Value);
         Assert.Equal(season1.Id.ToString("N"), overrideBody.SelectedSeasonId);
-        Assert.Single(dtoBatchCalls, c => c.Ids.SequenceEqual([special.Id, ep1.Id, ep2.Id]) && c.Options.Fields.Contains(ItemFields.MediaSources));
+        Assert.Single(dtoBatchCalls, c => c.Ids.SequenceEqual([special.Id, ep1.Id, ep2.Id])
+            && c.Options.Fields.Contains(ItemFields.Overview)
+            && !c.Options.Fields.Contains(ItemFields.MediaSources));
 
         // Unauthorised/unknown seasonId is ignored rather than leaking another show's season.
         var badSeasonRes = Assert.IsType<OkObjectResult>(await CreateController().Detail(show.Id.ToString("N"), seasonId: Guid.NewGuid().ToString("N")));
