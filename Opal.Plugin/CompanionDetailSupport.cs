@@ -322,7 +322,8 @@ internal static class CompanionDetailSupport
         IReadOnlyList<BaseItem> seasons,
         IReadOnlyList<Episode> sortedEpisodes,
         IReadOnlyDictionary<Guid, UserItemData> userDataMap,
-        bool includePlaybackHints = false)
+        bool includePlaybackHints = false,
+        bool includeExtras = false)
     {
         var sb = new StringBuilder(256);
         sb.Append("v1|")
@@ -335,6 +336,10 @@ internal static class CompanionDetailSupport
         if (includePlaybackHints)
         {
             sb.Append("|PH:1");
+        }
+        if (includeExtras)
+        {
+            sb.Append("|EX:1");
         }
 
         foreach (var season in seasons)
