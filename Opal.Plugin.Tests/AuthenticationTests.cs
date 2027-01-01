@@ -62,6 +62,7 @@ public sealed class AuthenticationTests
         Assert.IsType<UnauthorizedResult>(controller.Reconcile("Movie:0"));
         Assert.IsType<UnauthorizedResult>(controller.Inventory());
         Assert.IsType<UnauthorizedResult>(await controller.Detail(Guid.NewGuid().ToString("N")));
+        Assert.IsType<UnauthorizedResult>(await controller.Trailers(Guid.NewGuid().ToString("N")));
         Assert.IsType<UnauthorizedResult>(controller.Hydrate(new HydrateRequest { ItemIds = [Guid.NewGuid().ToString("N")] }));
         Assert.IsType<UnauthorizedResult>(controller.Collections());
         Assert.IsType<UnauthorizedResult>(controller.Playlists());

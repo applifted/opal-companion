@@ -108,6 +108,7 @@ public sealed class OpalController : ControllerBase
     private readonly PushNotificationService push;
     private readonly VisualHintsService? visualHints;
     private readonly PlaybackHintsService? playbackHints;
+    private readonly TrailerResolverService? trailers;
     private readonly InventoryIndexCache inventoryCache;
     private readonly IProviderManager? providerManager;
     private readonly IFileSystem? fileSystem;
@@ -131,8 +132,9 @@ public sealed class OpalController : ControllerBase
         PlaybackHintsService? playbackHints = null,
         IProviderManager? providerManager = null,
         IFileSystem? fileSystem = null,
-        InventoryIndexCache? inventoryCache = null)
-        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, providerManager, fileSystem, inventoryCache)
+        InventoryIndexCache? inventoryCache = null,
+        TrailerResolverService? trailers = null)
+        : this(users, library, dto, tv, views, userData, similarItems, playlists, journal, push, visualHints, playbackHints, entityAccess: null, providerManager, fileSystem, inventoryCache, trailers)
     {
     }
 
@@ -152,7 +154,8 @@ public sealed class OpalController : ControllerBase
         ICompanionEntityAccess? entityAccess,
         IProviderManager? providerManager = null,
         IFileSystem? fileSystem = null,
-        InventoryIndexCache? inventoryCache = null)
+        InventoryIndexCache? inventoryCache = null,
+        TrailerResolverService? trailers = null)
     {
         this.users = users;
         this.library = library;
@@ -166,6 +169,7 @@ public sealed class OpalController : ControllerBase
         this.push = push;
         this.visualHints = visualHints;
         this.playbackHints = playbackHints;
+        this.trailers = trailers;
         this.inventoryCache = inventoryCache ?? new InventoryIndexCache();
         this.providerManager = providerManager;
         this.fileSystem = fileSystem;
@@ -234,6 +238,7 @@ public sealed class OpalController : ControllerBase
             Reconcile = true,
             Inventory = true,
             VisualHints = true,
+            Trailers = true,
         });
 
     [HttpGet("Home")]
@@ -582,6 +587,54 @@ public sealed class OpalController : ControllerBase
             SpecialFeatures = specialFeatures,
             PlaybackHints = playbackHintsById,
         });
+    }
+
+    [HttpGet("Trailers/{itemId}")]
+    public async Task<IActionResult> Trailers(string itemId, CancellationToken cancellationToken = default)
+    {
+        var user = CurrentUser;
+        if (user is null) return Unauthorized();
+        if (!Guid.TryParse(itemId, out var parsedId) || parsedId == Guid.Empty) return NotFound();
+
+        var requested = library.GetItemById<BaseItem>(parsedId, user);
+        if (requested is null) return NotFound();
+
+        string? imdbId = null;
+        switch (requested)
+        {
+            case Movie or Series:
+                if (TrailerResolverService.TryExtractImdbId(requested, out var directId))
+                {
+                    imdbId = directId;
+                }
+                break;
+            case Season season:
+                if (TrailerResolverService.TryExtractImdbId(season, out var seasonImdbId))
+                {
+                    imdbId = seasonImdbId;
+                }
+                else if (season.SeriesId != Guid.Empty)
+                {
+                    // Seasons rarely carry their own IMDb ID; fall back to the authorised parent series.
+                    var parentSeries = library.GetItemById<Series>(season.SeriesId, user);
+                    if (parentSeries is null) return NotFound();
+                    if (TrailerResolverService.TryExtractImdbId(parentSeries, out var seriesImdbId))
+                    {
+                        imdbId = seriesImdbId;
+                    }
+                }
+                break;
+            default:
+                return Ok(new CompanionTrailersResponse());
+        }
+
+        if (imdbId is null || trailers is null)
+        {
+            return Ok(new CompanionTrailersResponse());
+        }
+
+        var resolved = await trailers.ResolveByImdbIdAsync(imdbId, cancellationToken).ConfigureAwait(false);
+        return Ok(new CompanionTrailersResponse { Trailers = resolved });
     }
 
     [HttpPost("Hydrate")]
