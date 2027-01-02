@@ -599,36 +599,27 @@ public sealed class OpalController : ControllerBase
         var requested = library.GetItemById<BaseItem>(parsedId, user);
         if (requested is null) return NotFound();
 
-        string? imdbId = null;
-        switch (requested)
+        var imdbId = string.Empty;
+        if (requested is Season season && season.SeriesId != Guid.Empty)
         {
-            case Movie or Series:
-                if (TrailerResolverService.TryExtractImdbId(requested, out var directId))
-                {
-                    imdbId = directId;
-                }
-                break;
-            case Season season:
-                if (TrailerResolverService.TryExtractImdbId(season, out var seasonImdbId))
-                {
-                    imdbId = seasonImdbId;
-                }
-                else if (season.SeriesId != Guid.Empty)
-                {
-                    // Seasons rarely carry their own IMDb ID; fall back to the authorised parent series.
-                    var parentSeries = library.GetItemById<Series>(season.SeriesId, user);
-                    if (parentSeries is null) return NotFound();
-                    if (TrailerResolverService.TryExtractImdbId(parentSeries, out var seriesImdbId))
-                    {
-                        imdbId = seriesImdbId;
-                    }
-                }
-                break;
-            default:
-                return Ok(new CompanionTrailersResponse());
+            // Check parent series visibility consistently, even when the season carries its own IMDb ID.
+            var parentSeries = library.GetItemById<Series>(season.SeriesId, user);
+            if (parentSeries is null) return NotFound();
+            if (!TrailerResolverService.TryExtractImdbId(season, out imdbId))
+            {
+                TrailerResolverService.TryExtractImdbId(parentSeries, out imdbId);
+            }
+        }
+        else if (requested is Movie or Series or Season)
+        {
+            TrailerResolverService.TryExtractImdbId(requested, out imdbId);
+        }
+        else
+        {
+            return Ok(new CompanionTrailersResponse());
         }
 
-        if (imdbId is null || trailers is null)
+        if (imdbId.Length == 0 || trailers is null)
         {
             return Ok(new CompanionTrailersResponse());
         }

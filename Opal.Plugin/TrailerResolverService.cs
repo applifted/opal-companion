@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Entities;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
@@ -31,11 +32,11 @@ public sealed class CompanionTrailerDto
 
 public sealed partial class TrailerResolverService : IDisposable
 {
-    internal const string DefaultEndpoint = "https://caching.graphql.imdb.com/";
     internal const int DefaultMaxCacheEntries = 512;
     private const int MaxTrailersPerTitle = 6;
     private const string TrailerContentTypeId = "amzn1.imdb.video.contenttype.trailer";
 
+    private static readonly Uri EndpointUri = new("https://caching.graphql.imdb.com/", UriKind.Absolute);
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     internal static readonly TimeSpan DefaultUpstreamTimeout = TimeSpan.FromSeconds(6);
@@ -77,7 +78,6 @@ public sealed partial class TrailerResolverService : IDisposable
     private readonly IHttpClientFactory? httpClientFactory;
     private readonly HttpClient? fallbackHttpClient;
     private readonly bool ownsHttpClient;
-    private readonly Uri endpointUri;
     private readonly TimeProvider timeProvider;
     private readonly TimeSpan upstreamTimeout;
     private readonly TimeSpan positiveCacheMaxTtl;
@@ -99,7 +99,16 @@ public sealed partial class TrailerResolverService : IDisposable
         IHttpClientFactory? httpClientFactory = null)
         : this(
             logger,
-            httpClient: httpClientFactory is null ? CreateDefaultHttpClient() : null,
+            httpClient: httpClientFactory is null
+                ? new HttpClient(new SocketsHttpHandler
+                {
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                    AutomaticDecompression = DecompressionMethods.All,
+                }, disposeHandler: true)
+                {
+                    Timeout = Timeout.InfiniteTimeSpan,
+                }
+                : null,
             httpClientFactory: httpClientFactory,
             ownsHttpClient: httpClientFactory is null)
     {
@@ -116,14 +125,12 @@ public sealed partial class TrailerResolverService : IDisposable
         TimeSpan? expirySafetyMargin = null,
         TimeSpan? negativeCacheTtl = null,
         int maxCacheEntries = DefaultMaxCacheEntries,
-        string endpoint = DefaultEndpoint,
         bool ownsHttpClient = false)
     {
         this.logger = logger;
         this.httpClientFactory = httpClientFactory;
         this.fallbackHttpClient = httpClient;
         this.ownsHttpClient = ownsHttpClient;
-        this.endpointUri = new Uri(endpoint, UriKind.Absolute);
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.upstreamTimeout = upstreamTimeout ?? DefaultUpstreamTimeout;
         this.positiveCacheMaxTtl = positiveCacheMaxTtl ?? DefaultPositiveCacheMaxTtl;
@@ -133,41 +140,18 @@ public sealed partial class TrailerResolverService : IDisposable
         this.maxCacheEntries = Math.Max(1, maxCacheEntries);
     }
 
-    private static HttpClient CreateDefaultHttpClient() =>
-        new(new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            AutomaticDecompression = DecompressionMethods.All,
-        }, disposeHandler: true)
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
-
     public void Dispose()
     {
-        List<InFlightRequest>? active = null;
         lock (gate)
         {
             if (disposed) return;
             disposed = true;
             cacheMap.Clear();
             cacheOrder.Clear();
-            if (inFlight.Count > 0)
-            {
-                active = [.. inFlight.Values];
-                inFlight.Clear();
-            }
+            inFlight.Clear();
         }
 
         disposeCts.Cancel();
-        if (active is not null)
-        {
-            foreach (var request in active)
-            {
-                request.CancelUpstream();
-            }
-        }
-
         disposeCts.Dispose();
         if (ownsHttpClient)
         {
@@ -182,9 +166,10 @@ public sealed partial class TrailerResolverService : IDisposable
 
         foreach (var (key, value) in item.ProviderIds)
         {
-            if (string.Equals(key, "Imdb", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(key, "Imdb", StringComparison.OrdinalIgnoreCase)
+                && TryNormalizeImdbId(value, out imdbId))
             {
-                return TryNormalizeImdbId(value, out imdbId);
+                return true;
             }
         }
 
@@ -255,12 +240,11 @@ public sealed partial class TrailerResolverService : IDisposable
             lock (gate)
             {
                 request.WaiterCount--;
-                if (request.WaiterCount <= 0 && !request.Completion.Task.IsCompleted)
+                if (request.WaiterCount <= 0
+                    && inFlight.TryGetValue(imdbId, out var current)
+                    && ReferenceEquals(current, request))
                 {
-                    if (inFlight.TryGetValue(imdbId, out var current) && ReferenceEquals(current, request))
-                    {
-                        inFlight.Remove(imdbId);
-                    }
+                    inFlight.Remove(imdbId);
                     shouldCancelUpstream = true;
                 }
             }
@@ -343,19 +327,15 @@ public sealed partial class TrailerResolverService : IDisposable
         }
         else
         {
-            var earliestUrlExpiry = trailers.Min(t => t.ExpiresAt);
-            if (earliestUrlExpiry is { } earliest)
+            expiresAt = now + positiveCacheMaxTtl;
+            foreach (var trailer in trailers)
             {
-                var safeExpiry = earliest - expirySafetyMargin;
-                if (safeExpiry <= now) return;
-
-                var cappedExpiry = now + positiveCacheMaxTtl;
-                expiresAt = safeExpiry < cappedExpiry ? safeExpiry : cappedExpiry;
+                var limit = trailer.ExpiresAt is { } exp
+                    ? exp - expirySafetyMargin
+                    : now + positiveCacheFallbackTtl;
+                if (limit < expiresAt) expiresAt = limit;
             }
-            else
-            {
-                expiresAt = now + positiveCacheFallbackTtl;
-            }
+            if (expiresAt <= now) return;
         }
 
         if (cacheMap.TryGetValue(imdbId, out var existing))
@@ -379,10 +359,11 @@ public sealed partial class TrailerResolverService : IDisposable
         string imdbId,
         CancellationToken cancellationToken)
     {
-        var client = httpClientFactory?.CreateClient() ?? fallbackHttpClient!;
+        using var factoryClient = httpClientFactory?.CreateClient(NamedClient.Default);
+        var client = factoryClient ?? fallbackHttpClient!;
         var payload = JsonSerializer.Serialize(new { query = GraphQlQuery, variables = new { id = imdbId } });
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpointUri)
+        using var request = new HttpRequestMessage(HttpMethod.Post, EndpointUri)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json"),
         };
@@ -429,10 +410,11 @@ public sealed partial class TrailerResolverService : IDisposable
 
         var trailers = new List<CompanionTrailerDto>();
         var seenVideoIds = new HashSet<string>(StringComparer.Ordinal);
+        var sawExpiredStream = false;
 
         if (envelope.Data.Title.LatestTrailer is { } latest)
         {
-            TryAddVideoNode(latest, requireTrailerContentType: false, now, seenVideoIds, trailers);
+            TryAddVideoNode(latest, requireTrailerContentType: false, now, seenVideoIds, trailers, ref sawExpiredStream);
         }
 
         if (envelope.Data.Title.PrimaryVideos?.Edges is { } edges)
@@ -442,9 +424,14 @@ public sealed partial class TrailerResolverService : IDisposable
                 if (trailers.Count >= MaxTrailersPerTitle) break;
                 if (edge?.Node is { } node)
                 {
-                    TryAddVideoNode(node, requireTrailerContentType: true, now, seenVideoIds, trailers);
+                    TryAddVideoNode(node, requireTrailerContentType: true, now, seenVideoIds, trailers, ref sawExpiredStream);
                 }
             }
+        }
+
+        if (trailers.Count == 0 && sawExpiredStream)
+        {
+            return ([], false);
         }
 
         return (trailers.ToArray(), true);
@@ -455,7 +442,8 @@ public sealed partial class TrailerResolverService : IDisposable
         bool requireTrailerContentType,
         DateTimeOffset now,
         HashSet<string> seenVideoIds,
-        List<CompanionTrailerDto> results)
+        List<CompanionTrailerDto> results,
+        ref bool sawExpiredStream)
     {
         if (requireTrailerContentType
             && !string.Equals(node.ContentType?.Id, TrailerContentTypeId, StringComparison.OrdinalIgnoreCase)
@@ -470,7 +458,7 @@ public sealed partial class TrailerResolverService : IDisposable
             return;
         }
 
-        var best = SelectBestStream(node.PlaybackURLs, now);
+        var best = SelectBestStream(node.PlaybackURLs, now, ref sawExpiredStream);
         if (best is null) return;
 
         var title = node.Name?.Value?.Trim();
@@ -494,7 +482,10 @@ public sealed partial class TrailerResolverService : IDisposable
         });
     }
 
-    private static SelectedStream? SelectBestStream(GraphQlPlaybackUrl[] playbackUrls, DateTimeOffset now)
+    private static SelectedStream? SelectBestStream(
+        GraphQlPlaybackUrl[] playbackUrls,
+        DateTimeOffset now,
+        ref bool sawExpiredStream)
     {
         SelectedStream? best = null;
         var bestScore = int.MinValue;
@@ -513,7 +504,11 @@ public sealed partial class TrailerResolverService : IDisposable
             if (kind == StreamKind.Unsupported) continue;
 
             var expiresAt = TryParseExpiresAt(uri);
-            if (expiresAt is { } exp && exp <= now) continue;
+            if (expiresAt is { } exp && exp <= now)
+            {
+                sawExpiredStream = true;
+                continue;
+            }
 
             var (height, quality, isAuto) = ParseQuality(entry.VideoDefinition?.Trim(), entry.DisplayName?.Value?.Trim());
             var score = ScoreStream(kind, height, isAuto);
@@ -594,7 +589,8 @@ public sealed partial class TrailerResolverService : IDisposable
         {
             if (string.Equals(key, "Expires", StringComparison.OrdinalIgnoreCase)
                 && long.TryParse(values.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var unix)
-                && unix > 0)
+                && unix > 0
+                && unix <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
             {
                 return DateTimeOffset.FromUnixTimeSeconds(unix);
             }

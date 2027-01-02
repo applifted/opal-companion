@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Common.Net;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
@@ -76,6 +77,7 @@ public sealed class TrailerResolverTests : IDisposable
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handlerFunc,
         TimeSpan? upstreamTimeout = null,
         TimeSpan? positiveCacheMaxTtl = null,
+        TimeSpan? positiveCacheFallbackTtl = null,
         TimeSpan? expirySafetyMargin = null,
         TimeSpan? negativeCacheTtl = null,
         int maxCacheEntries = TrailerResolverService.DefaultMaxCacheEntries)
@@ -88,6 +90,7 @@ public sealed class TrailerResolverTests : IDisposable
             timeProvider: clock,
             upstreamTimeout: upstreamTimeout,
             positiveCacheMaxTtl: positiveCacheMaxTtl,
+            positiveCacheFallbackTtl: positiveCacheFallbackTtl,
             expirySafetyMargin: expirySafetyMargin,
             negativeCacheTtl: negativeCacheTtl,
             maxCacheEntries: maxCacheEntries,
@@ -313,16 +316,26 @@ public sealed class TrailerResolverTests : IDisposable
             SeriesId = series.Id,
             ProviderIds = new Dictionary<string, string>(),
         };
+        var seasonWithImdb = new Season
+        {
+            Id = Guid.NewGuid(),
+            Name = "Season 2",
+            SeriesId = series.Id,
+            ProviderIds = new Dictionary<string, string> { ["Imdb"] = "tt1234567" },
+        };
 
         library.Setup(l => l.GetItemById<BaseItem>(series.Id, user)).Returns(series);
         library.Setup(l => l.GetItemById<BaseItem>(seasonWithoutImdb.Id, user)).Returns(seasonWithoutImdb);
+        library.Setup(l => l.GetItemById<BaseItem>(seasonWithImdb.Id, user)).Returns(seasonWithImdb);
         library.Setup(l => l.GetItemById<Series>(series.Id, user)).Returns(series);
 
-        var upstreamCalls = 0;
-        var service = CreateService((_, _) =>
+        var requestedImdbIds = new List<string>();
+        var service = CreateService(async (req, ct) =>
         {
-            Interlocked.Increment(ref upstreamCalls);
-            return Task.FromResult(JsonResponse(BuildTrailerPayload("tt0903747", expiresAt.ToUnixTimeSeconds())));
+            using var doc = JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));
+            var id = doc.RootElement.GetProperty("variables").GetProperty("id").GetString()!;
+            requestedImdbIds.Add(id);
+            return JsonResponse(BuildTrailerPayload(id, expiresAt.ToUnixTimeSeconds()));
         });
 
         var controller = CreateController(service);
@@ -331,11 +344,15 @@ public sealed class TrailerResolverTests : IDisposable
         var seriesResponse = Assert.IsType<CompanionTrailersResponse>(seriesOk.Value);
         Assert.NotEmpty(seriesResponse.Trailers);
 
-        // Season falls back to parent Series IMDb ID and hits the cache populated above.
+        // Season without IMDb ID falls back to parent Series and hits cache.
         var seasonOk = Assert.IsType<OkObjectResult>(await controller.Trailers(seasonWithoutImdb.Id.ToString("N")));
         var seasonResponse = Assert.IsType<CompanionTrailersResponse>(seasonOk.Value);
         Assert.Equal(seriesResponse.Trailers.Length, seasonResponse.Trailers.Length);
-        Assert.Equal(1, upstreamCalls);
+
+        // Season with its own IMDb ID resolves its own trailers instead of falling back.
+        var ownOk = Assert.IsType<OkObjectResult>(await controller.Trailers(seasonWithImdb.Id.ToString("N")));
+        Assert.NotEmpty(Assert.IsType<CompanionTrailersResponse>(ownOk.Value).Trailers);
+        Assert.Equal(["tt0903747", "tt1234567"], requestedImdbIds);
     }
 
     [Fact]
@@ -347,6 +364,7 @@ public sealed class TrailerResolverTests : IDisposable
             Id = Guid.NewGuid(),
             Name = "Season 1",
             SeriesId = seriesId,
+            ProviderIds = new Dictionary<string, string> { ["Imdb"] = "tt1111111" },
         };
         library.Setup(l => l.GetItemById<BaseItem>(season.Id, user)).Returns(season);
         library.Setup(l => l.GetItemById<Series>(seriesId, user)).Returns((Series?)null);
@@ -667,6 +685,162 @@ public sealed class TrailerResolverTests : IDisposable
         var recovered = await service.ResolveByImdbIdAsync("tt0133093");
         Assert.NotEmpty(recovered);
         Assert.Equal(6, step);
+    }
+
+    [Fact]
+    public async Task OutOfRangeExpiresQueryParameterIsIgnoredWithoutDroppingTrailers()
+    {
+        var validExpiry = clock.GetUtcNow().AddHours(6).ToUnixTimeSeconds();
+        var payload = $$"""
+            {"data":{"title":{"id":"tt15239678",
+              "latestTrailer":{"id":"vi100","name":{"value":"Official Trailer"},"playbackURLs":[
+                {"url":"https://imdb-video.media-imdb.com/vi100/1080p.mp4?Expires=1780315200000&Signature=abc","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}]},
+              "primaryVideos":{"edges":[{"node":{"id":"vi200","name":{"value":"Teaser Trailer"},
+                "contentType":{"id":"amzn1.imdb.video.contenttype.trailer"},
+                "playbackURLs":[{"url":"https://imdb-video.media-imdb.com/vi200/720p.mp4?Expires={{validExpiry}}&Signature=def","videoDefinition":"DEF_720p","videoMimeType":"MP4"}]} } ] } } } }
+            """;
+
+        var trailers = await CreateService((_, _) => Task.FromResult(JsonResponse(payload))).ResolveByImdbIdAsync("tt15239678");
+
+        Assert.Equal(2, trailers.Length);
+        Assert.Equal("vi100", trailers[0].Id);
+        Assert.Null(trailers[0].ExpiresAt);
+        Assert.Equal("vi200", trailers[1].Id);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(validExpiry), trailers[1].ExpiresAt);
+    }
+
+    [Fact]
+    public async Task MixedKnownAndUnknownExpiresAtHonoursFallbackTtl()
+    {
+        var upstreamCalls = 0;
+        var service = CreateService(
+            (_, _) =>
+            {
+                Interlocked.Increment(ref upstreamCalls);
+                var farExpiry = clock.GetUtcNow().AddHours(12).ToUnixTimeSeconds();
+                var payload = $$"""
+                    {"data":{"title":{"id":"tt0133093",
+                      "latestTrailer":{"id":"vi100","name":{"value":"Official Trailer"},"playbackURLs":[
+                        {"url":"https://imdb-video.media-imdb.com/vi100/1080p.mp4?Expires={{farExpiry}}&Signature=abc","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}]},
+                      "primaryVideos":{"edges":[{"node":{"id":"vi200","name":{"value":"Signed Policy Trailer"},
+                        "contentType":{"id":"amzn1.imdb.video.contenttype.trailer"},
+                        "playbackURLs":[{"url":"https://imdb-video.media-imdb.com/vi200/1080p.mp4?Policy=xyz","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}]} } ] } } } }
+                    """;
+                return Task.FromResult(JsonResponse(payload));
+            },
+            positiveCacheMaxTtl: TimeSpan.FromHours(6),
+            positiveCacheFallbackTtl: TimeSpan.FromMinutes(30),
+            expirySafetyMargin: TimeSpan.FromMinutes(30));
+
+        Assert.Equal(2, (await service.ResolveByImdbIdAsync("tt0133093")).Length);
+        Assert.Equal(1, upstreamCalls);
+
+        // At +29m, still cached under positiveCacheFallbackTtl (30m).
+        clock.Advance(TimeSpan.FromMinutes(29));
+        Assert.Equal(2, (await service.ResolveByImdbIdAsync("tt0133093")).Length);
+        Assert.Equal(1, upstreamCalls);
+
+        // At +31m, fallback TTL has expired even though vi100's signed URL is hours away.
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.Equal(2, (await service.ResolveByImdbIdAsync("tt0133093")).Length);
+        Assert.Equal(2, upstreamCalls);
+    }
+
+    [Fact]
+    public async Task DisposeCancelsInFlightFetchAndCompletesWaiter()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = CreateService(async (_, ct) =>
+        {
+            started.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled.TrySetResult();
+                throw;
+            }
+            return JsonResponse("{}");
+        });
+
+        var resolveTask = service.ResolveByImdbIdAsync("tt0133093");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        service.Dispose();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Empty(await resolveTask.WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task ExpiredUpstreamUrlsAreFilteredAndNotNegativeCached()
+    {
+        var call = 0;
+        var expiredUnix = clock.GetUtcNow().AddMinutes(-1).ToUnixTimeSeconds();
+        var validUnix = clock.GetUtcNow().AddHours(6).ToUnixTimeSeconds();
+        var service = CreateService((_, _) =>
+        {
+            var urls = Interlocked.Increment(ref call) == 1
+                ? $$"""{"url":"https://imdb-video.media-imdb.com/vi100/1080p.mp4?Expires={{expiredUnix}}","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}"""
+                : $$"""
+                    {"url":"https://imdb-video.media-imdb.com/vi100/1080p.mp4?Expires={{expiredUnix}}","videoDefinition":"DEF_1080p","videoMimeType":"MP4"},
+                    {"url":"https://imdb-video.media-imdb.com/vi100/720p.mp4?Expires={{validUnix}}","videoDefinition":"DEF_720p","videoMimeType":"MP4"}
+                    """;
+            return Task.FromResult(JsonResponse(
+                $$"""{"data":{"title":{"id":"tt0133093","latestTrailer":{"id":"vi100","name":{"value":"Official Trailer"},"playbackURLs":[{{urls}}]} } } }"""));
+        });
+
+        // Expired-only response returns empty and is NOT negative-cached.
+        Assert.Empty(await service.ResolveByImdbIdAsync("tt0133093"));
+        Assert.Equal(1, call);
+
+        // Next call immediately refetches, skips expired 1080p, and selects valid 720p.
+        var recovered = await service.ResolveByImdbIdAsync("tt0133093");
+        Assert.Single(recovered);
+        Assert.Equal(720, recovered[0].Height);
+        Assert.Contains("720p.mp4", recovered[0].Url);
+        Assert.Equal(2, call);
+    }
+
+    [Fact]
+    public async Task NonHttpsUrlsAreRejectedAndTrailersAreCappedAtSix()
+    {
+        var validUnix = clock.GetUtcNow().AddHours(6).ToUnixTimeSeconds();
+        var edges = new List<string>
+        {
+            $$"""{"node":{"id":"vi-http-only","name":{"value":"Insecure"},"thumbnail":{"url":"https://m.media-amazon.com/images/t.jpg"},"contentType":{"id":"amzn1.imdb.video.contenttype.trailer"},"playbackURLs":[{"url":"http://imdb-video.media-imdb.com/vi-http/1080p.mp4?Expires={{validUnix}}","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}] } }""",
+        };
+        for (var i = 1; i <= 8; i++)
+        {
+            var thumb = i == 1 ? "http://m.media-amazon.com/images/insecure.jpg" : $"https://m.media-amazon.com/images/t-{i}.jpg";
+            edges.Add($$"""{"node":{"id":"vi{{i}}","name":{"value":"Trailer {{i}}"},"thumbnail":{"url":"{{thumb}}"},"contentType":{"id":"amzn1.imdb.video.contenttype.trailer"},"playbackURLs":[{"url":"https://imdb-video.media-imdb.com/vi{{i}}/1080p.mp4?Expires={{validUnix}}","videoDefinition":"DEF_1080p","videoMimeType":"MP4"}] } }""");
+        }
+
+        var payload = $$"""{"data":{"title":{"id":"tt15239678","latestTrailer":null,"primaryVideos":{"edges":[{{string.Join(",", edges)}}]} } } }""";
+        var trailers = await CreateService((_, _) => Task.FromResult(JsonResponse(payload))).ResolveByImdbIdAsync("tt15239678");
+
+        Assert.Equal(6, trailers.Length);
+        Assert.DoesNotContain(trailers, t => t.Id == "vi-http-only");
+        Assert.Equal("vi1", trailers[0].Id);
+        Assert.Null(trailers[0].ThumbnailUrl);
+        Assert.Equal("vi6", trailers[5].Id);
+        Assert.Equal("https://m.media-amazon.com/images/t-6.jpg", trailers[5].ThumbnailUrl);
+    }
+
+    [Fact]
+    public async Task HttpClientFactoryConstructorRequestsDefaultNamedClient()
+    {
+        var validUnix = DateTimeOffset.UtcNow.AddHours(6).ToUnixTimeSeconds();
+        var factory = new Mock<IHttpClientFactory>(MockBehavior.Strict);
+        factory.Setup(f => f.CreateClient(NamedClient.Default))
+            .Returns(() => new HttpClient(new StubHttpMessageHandler(
+                (_, _) => Task.FromResult(JsonResponse(BuildTrailerPayload("tt15239678", validUnix))))));
+
+        using var service = new TrailerResolverService(NullLogger<TrailerResolverService>.Instance, factory.Object);
+        Assert.NotEmpty(await service.ResolveByImdbIdAsync("tt15239678"));
+        factory.Verify(f => f.CreateClient(NamedClient.Default), Times.Once);
     }
 
     private sealed class StubHttpMessageHandler(
